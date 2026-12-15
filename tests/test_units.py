@@ -77,6 +77,74 @@ class ExtractTest(unittest.TestCase):
         self.assertEqual(gr.collect_response_models(gr.parse_payloads(body)), ["gpt-4o"])
 
 
+class ScannerTest(unittest.TestCase):
+    """ModelScanner 边收边解析的结果，必须与整段缓存后解析（旧做法）一致，不论分块怎么切。"""
+
+    CASES = [
+        (json.dumps({"id": "x", "model": "gpt-4o-2024-08-06", "choices": []}).encode(), "application/json"),
+        (sse({"model": "gpt-4o", "choices": []}, {"model": "gpt-4o-mini", "choices": []}), "text/event-stream"),
+        (b"event: response.created\r\ndata: " + json.dumps({"type": "response.created", "response": {"model": "gpt-5"}}).encode()
+         + b"\r\n\r\nevent: response.output_text.delta\r\ndata: {\"delta\":\"hi\"}\r\n\r\n", "text/event-stream"),
+        (sse({"model": "gpt-4o"}), "application/json"),                      # content-type 写错的流
+        (b"\n\n  " + sse({"model": "gpt-4.1"}), ""),                          # 开头有空白、没有 content-type
+        (sse("v1", {"p": "", "o": "add", "v": {"message": {"metadata": {"model_slug": "gpt-5"}}}},
+             {"p": "/message/metadata/model_slug", "o": "replace", "v": "gpt-5-mini"}), "text/event-stream"),
+        (b'{"model": "gpt-4o"}\n{"model": "gpt-4o-mini"}\n', "application/x-ndjson"),
+        (b'data: {"model": "gpt-4o",\ndata:  "choices": []}\n\n', "text/event-stream"),   # 多行 data
+        (b'data: {"model": "gpt-4o"}', "text/event-stream"),                  # 结尾没有空行
+        (b"", "text/event-stream"),
+    ]
+
+    def scan(self, body: bytes, ctype: str, step: int, limit: int = 1 << 20) -> list[str]:
+        s = gr.ModelScanner(ctype, limit)
+        for i in range(0, len(body), step):
+            s.feed(body[i:i + step])
+        return s.finish()
+
+    def test_same_as_full_parse_any_chunking(self):
+        for body, ctype in self.CASES:
+            want = gr.collect_response_models(gr.parse_payloads(body, ctype)) if body else []
+            for step in (1, 2, 3, 7, 64, 1 << 20):
+                self.assertEqual(self.scan(body, ctype, step), want, (body[:60], step))
+
+    def test_oversized_event_dropped_others_kept(self):
+        big = {"type": "response.output_text.delta", "delta": "x" * 5000}
+        body = sse({"type": "response.created", "response": {"model": "gpt-5"}}, big,
+                   {"type": "response.completed", "response": {"model": "gpt-5-mini"}})
+        s = gr.ModelScanner("text/event-stream", limit=1000)
+        for i in range(0, len(body), 300):
+            s.feed(body[i:i + 300])
+        self.assertEqual(s.finish(), ["gpt-5", "gpt-5-mini"])
+        self.assertTrue(s.truncated)
+
+    def test_memory_bounded_for_long_stream(self):
+        ev = sse({"type": "response.output_text.delta", "delta": "y" * 1000})
+        s = gr.ModelScanner("text/event-stream", limit=1 << 20)
+        s.feed(sse({"type": "response.created", "response": {"model": "gpt-5"}}))
+        for _ in range(5000):          # 约 5 MB
+            s.feed(ev)
+            self.assertLess(len(s._line) + s._data_len, 4096)
+        self.assertEqual(s.finish(), ["gpt-5"])
+
+    def test_keep_raw_for_debug_dump(self):
+        body = sse({"model": "gpt-4o"})
+        s = gr.ModelScanner("text/event-stream", keep_raw=True)
+        s.feed(body)
+        self.assertEqual(bytes(s.raw), body)
+
+    def test_response_tap_decompresses_stream(self):
+        import gzip
+        import brotli
+        from aimon.addon import ResponseTap
+        body = sse({"type": "response.created", "response": {"model": "gpt-5"}},
+                   {"type": "response.completed", "response": {"model": "gpt-5"}})
+        for enc, data in (("gzip", gzip.compress(body)), ("br", brotli.compress(body)), ("", body)):
+            tap = ResponseTap({"content-type": "text/event-stream", "content-encoding": enc}, 1 << 20)
+            out = b"".join(tap(data[i:i + 5]) for i in range(0, len(data), 5))
+            self.assertEqual(out, data, enc)          # 转发给客户端的字节原样不变
+            self.assertEqual(tap.finish(), ["gpt-5"], enc)
+
+
 class CompareTest(unittest.TestCase):
     rules = gr.Rules()
 

@@ -5,18 +5,18 @@ import asyncio
 import json
 import os
 import time
+import zlib
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from mitmproxy import ctx, http
-
-from .console import safe_print
 from mitmproxy.net import encoding
 
 from . import gpt_rules as gr
 from . import procinfo
 from .config import load_config
+from .console import safe_print
 from .notifier import Notifier
 
 STATUS_LABEL = {
@@ -33,6 +33,71 @@ _RESET = "\033[0m"
 
 # ChatGPT 网页的回复可能经由另一条流（stream handoff）返回；在此时间内把后到的 model_slug 关联回原请求。
 CHATGPT_LINK_SECONDS = 120
+
+
+def _stream_decoder(enc: str):
+    """返回逐块解压的函数；不支持流式解压的编码返回 None（改为先存原文、结束时整体解压）。"""
+    if enc in ("", "identity", "none"):
+        return lambda b: b
+    if enc in ("gzip", "x-gzip"):
+        return zlib.decompressobj(16 + zlib.MAX_WBITS).decompress
+    if enc == "br":
+        import brotli
+        return brotli.Decompressor().process
+    if enc == "zstd" and getattr(encoding, "zstd", None) is not None:
+        return encoding.zstd.ZstdDecompressor().decompress
+    return None
+
+
+class ResponseTap:
+    """接在 flow.response.stream 上：每个分块原样转发给客户端，同时解压后交给 ModelScanner 提取模型名。
+
+    不保留整段回复，内存占用只和「未收完的一个 SSE 事件」有关。
+    """
+
+    def __init__(self, headers, limit: int, keep_raw: bool = False):
+        self.limit = limit
+        self.enc = headers.get("content-encoding", "").strip().lower()
+        self.scanner = gr.ModelScanner(headers.get("content-type", ""), limit, keep_raw)
+        self._decode = _stream_decoder(self.enc)
+        self._encoded = bytearray() if self._decode is None else None
+        self._decoded = 0
+        self._failed = False
+
+    def __call__(self, chunk: bytes) -> bytes:
+        if chunk and not self._failed:
+            try:
+                self._consume(chunk)
+            except Exception:  # noqa: BLE001  解析出错只影响判定，绝不能影响转发
+                self._failed = True
+        return chunk
+
+    def _consume(self, chunk: bytes) -> None:
+        if self._encoded is not None:
+            room = self.limit - len(self._encoded)
+            if room > 0:
+                self._encoded += chunk[:room]
+            return
+        out = self._decode(chunk)
+        self._decoded += len(out)
+        if self._decoded > 10 * self.limit:     # 异常大的解压结果（压缩炸弹之类），停止解析
+            self._failed = self.scanner.truncated = True
+            return
+        self.scanner.feed(out)
+
+    def finish(self) -> list[str]:
+        if self._encoded:
+            data, self._encoded = bytes(self._encoded), bytearray()
+            try:
+                data = encoding.decode(data, self.enc)
+            except ValueError:
+                pass            # 被截断的压缩流无法解码，按原文解析（多半解析不出模型）
+            self.scanner.feed(data)
+        return self.scanner.finish()
+
+    @property
+    def raw(self) -> bytes:
+        return bytes(self.scanner.raw or b"")
 
 
 class AIModelMonitor:
@@ -91,6 +156,13 @@ class AIModelMonitor:
 
     # ------------------------------------------------------------ HTTP
 
+    def requestheaders(self, flow: http.HTTPFlow) -> None:
+        req = flow.request
+        if req.headers.get("upgrade", "").lower() == "websocket":
+            return
+        if gr.classify_endpoint(req.method, req.pretty_host, req.path) is None:
+            req.stream = True        # 与模型无关的请求（上传文件等）直接流式转发，不在内存里攒整段正文
+
     def request(self, flow: http.HTTPFlow) -> None:
         req = flow.request
         if req.headers.get("upgrade", "").lower() == "websocket":
@@ -120,28 +192,24 @@ class AIModelMonitor:
                 and flow.request.path.startswith("/backend-api/") and self._chatgpt_pending:
             # 可能是 ChatGPT 网页把回复交给另一条流，抓下来找 model_slug
             info = flow.metadata["aimon"] = {"aux_chatgpt": True}
-        if info is None or (info.get("aux_chatgpt") and "event-stream" not in ctype):
+        if info is not None and info.get("aux_chatgpt") and "event-stream" not in ctype:
+            info = flow.metadata["aimon"] = None
+        if info is None:
+            if flow.response.status_code != 101:
+                flow.response.stream = True      # 与模型无关的回复（页面资源、下载等）直接流式转发
             return
-        # 一律按流转发：边转发给客户端边留一份用于解析，不影响流式输出的实时性
+        # 一律按流转发：边转发给客户端边提取模型名，不影响流式输出的实时性
         # （有些中转站流式回复的 content-type 不是 text/event-stream，按内容类型判断会把流攒成一整块）
-        buf = bytearray()
-        limit = int(self.cfg["max_capture_bytes"])
-        info["_buf"] = buf
-
-        def tap(chunk: bytes) -> bytes:
-            if len(buf) < limit:
-                buf.extend(chunk)
-            return chunk
-
+        tap = ResponseTap(flow.response.headers, int(self.cfg["max_capture_bytes"]), bool(self.cfg.get("debug_dump")))
+        info["_tap"] = tap
         flow.response.stream = tap
 
     def response(self, flow: http.HTTPFlow) -> None:
         info = flow.metadata.get("aimon")
         if info is None or flow.response.status_code == 101:
             return
-        raw = self._response_bytes(flow, info)
+        models = self._response_models(flow, info)
         ctype = flow.response.headers.get("content-type", "")
-        models = gr.collect_response_models(gr.parse_payloads(raw, ctype)) if raw else []
 
         if info.get("aux_chatgpt"):
             if models:
@@ -151,7 +219,7 @@ class AIModelMonitor:
         info["http_status"] = flow.response.status_code
         info["streamed"] = bool(info.get("stream_requested")) or "event-stream" in ctype.lower()
         if self.cfg.get("debug_dump"):
-            info["_resp_body"] = raw.decode("utf-8", errors="replace")
+            info["_resp_body"] = self._response_raw(flow, info).decode("utf-8", errors="replace")
         if flow.response.status_code >= 400:
             self._report(info, gr.Verdict("error", f"HTTP {flow.response.status_code}"), models)
             return
@@ -175,9 +243,7 @@ class AIModelMonitor:
             info["http_status"] = resp.status_code
             ctype = resp.headers.get("content-type", "")
             info["streamed"] = bool(info.get("stream_requested")) or "event-stream" in ctype.lower()
-        raw = self._response_bytes(flow, info) if resp is not None else b""
-        ctype = resp.headers.get("content-type", "") if resp is not None else ""
-        models = gr.collect_response_models(gr.parse_payloads(raw, ctype)) if raw else []
+        models = self._response_models(flow, info) if resp is not None else []
         who = "客户端" if by_client else "服务端或网络"
         if resp is not None and resp.status_code >= 400:
             verdict = gr.Verdict("error", f"HTTP {resp.status_code}，随后连接被{who}关闭（{msg}）")
@@ -194,10 +260,16 @@ class AIModelMonitor:
     # ------------------------------------------------------------ WebSocket（Responses API 的 WebSocket 传输）
 
     def websocket_message(self, flow: http.HTTPFlow) -> None:
-        st = flow.metadata.get("aimon_ws")
-        if st is None or flow.websocket is None:
+        if flow.websocket is None:
             return
-        msg = flow.websocket.messages[-1]
+        msgs = flow.websocket.messages
+        msg = msgs[-1]
+        # mitmproxy 会把整条连接的全部消息留在内存里直到断开；只保留当前这条（mitmproxy 转发时只用当前消息）
+        if len(msgs) > 1:
+            del msgs[:-1]
+        st = flow.metadata.get("aimon_ws")
+        if st is None:
+            return
         try:
             obj = json.loads(msg.content)
         except (ValueError, UnicodeDecodeError):
@@ -272,19 +344,21 @@ class AIModelMonitor:
         }
 
     @staticmethod
-    def _response_bytes(flow: http.HTTPFlow, info: dict) -> bytes:
-        if "_buf" in info:
-            raw = bytes(info["_buf"])
-            enc = flow.response.headers.get("content-encoding", "") if flow.response else ""
-            if enc and enc.lower() != "identity":
-                try:
-                    raw = encoding.decode(raw, enc)
-                except ValueError:
-                    pass  # 被截断的压缩流无法解码，按原文解析（多半解析不出模型）
-            return raw
-        if flow.response is None:
-            return b""
-        return flow.response.get_content(strict=False) or b""
+    def _response_models(flow: http.HTTPFlow, info: dict) -> list[str]:
+        tap = info.get("_tap")
+        if tap is not None:
+            return tap.finish()
+        if flow.response is None or flow.response.raw_content is None:
+            return []
+        raw = flow.response.get_content(strict=False) or b""
+        return gr.collect_response_models(gr.parse_payloads(raw, flow.response.headers.get("content-type", "")))
+
+    @staticmethod
+    def _response_raw(flow: http.HTTPFlow, info: dict) -> bytes:
+        tap = info.get("_tap")
+        if tap is not None:
+            return tap.raw
+        return (flow.response.get_content(strict=False) or b"") if flow.response is not None else b""
 
     def _report(self, info: dict, verdict: gr.Verdict, models: list[str]) -> None:
         if info.get("_reported"):

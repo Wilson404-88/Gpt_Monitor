@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import queue
 import subprocess
 import sys
@@ -26,6 +27,7 @@ sys.path.insert(0, str(ROOT))
 
 import pystray  # noqa: E402
 from PIL import Image, ImageDraw, ImageFont  # noqa: E402
+from PIL import IcoImagePlugin  # noqa: E402,F401  pystray 存 ICO 时，避免 PIL 为找格式加载全部插件（含 AVIF/WebP 原生库）
 
 from aimon import service as svc  # noqa: E402
 from aimon.config import APP_DIR, DATA_DIR, DEFAULT_CONFIG_PATH, FROZEN, load_config  # noqa: E402
@@ -43,6 +45,7 @@ WM_QUERYENDSESSION, WM_ENDSESSION = 0x0011, 0x0016
 
 # ------------------------------------------------------------------ 图标 / 自启 / 快捷方式
 
+@functools.lru_cache(maxsize=None)
 def make_image(state: str, size: int = 64) -> Image.Image:
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -324,7 +327,8 @@ class TrayApp:
                 self._alert(r)
         if changed:
             self.refresh()
-        if time.monotonic() - self._cert_checked > 10:
+        # 枚举系统根证书有一定开销：没装时每 10 秒查一次（装好后图标能及时变绿），装好后每分钟查一次
+        if time.monotonic() - self._cert_checked > (60 if self.cert_ok else 10):
             self._cert_checked = time.monotonic()
             self._set_cert_ok(svc.ca_installed(self.cfg["cert_dir"]))
         if not self._quitting:
@@ -520,6 +524,12 @@ def main() -> int:
     threading.excepthook = lambda a: _log_exc(f"thread {a.thread.name if a.thread else ''}", a.exc_type, a.exc_value, a.exc_traceback)
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except (AttributeError, OSError):
+        pass
+    # 窗口获得焦点时，输入法（如搜狗）会把自己的模块和皮肤加载进本进程，常驻占用 30 MB 以上。
+    # 本程序的输入框只填域名、端口、模型名，不需要输入法，整个进程禁用。
+    try:
+        ctypes.windll.imm32.ImmDisableIME(ctypes.c_uint32(0xFFFFFFFF))      # -1：本进程所有线程
     except (AttributeError, OSError):
         pass
     import argparse

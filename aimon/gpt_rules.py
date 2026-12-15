@@ -167,6 +167,139 @@ def collect_response_models(payloads: Iterable[Any]) -> list[str]:
     return list(seen)
 
 
+_SSE_START = (b"data:", b"event:", b"id:", b"retry:", b":")
+
+
+class ModelScanner:
+    """边接收回复边提取模型名，不保留整段正文（结果与 collect_response_models(parse_payloads(...)) 一致）。
+
+    - SSE（流式）回复：每收齐一个事件就解析、取出模型名，然后丢弃；只缓存未收完的一行 / 一个事件。
+    - 其他回复（普通 JSON / NDJSON）：必须等正文收完才能解析，缓存前 limit 字节，finish() 时解析。
+    - 单行或单个事件超过 limit 字节时丢弃这一事件（多半是图片之类的大块数据），不影响其他事件。
+    - keep_raw=True 时另存前 limit 字节原文，供 debug_dump 使用。
+    """
+
+    def __init__(self, content_type: str = "", limit: int = 20_000_000, keep_raw: bool = False):
+        self.content_type = content_type
+        self.limit = limit
+        self.sse: bool | None = True if "event-stream" in content_type.lower() else None   # None：看到正文开头再定
+        self.raw: bytearray | None = bytearray() if keep_raw else None
+        self.truncated = False
+        self._models: dict[str, None] = {}
+        self._body = bytearray()          # 非 SSE 的正文；或还没判断类型前收到的数据
+        self._line = bytearray()          # SSE：未收完的一行
+        self._skip_line = False           # SSE：当前行太长，丢弃到行尾
+        self._data: list[bytes] = []      # SSE：当前事件已收到的 data 行
+        self._data_len = 0
+        self._drop_event = False
+
+    # ---- 输入
+
+    def feed(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        if self.raw is not None and len(self.raw) < self.limit:
+            self.raw += chunk[: self.limit - len(self.raw)]
+        if self.sse is None:
+            self._body += chunk
+            head = bytes(self._body[:64]).lstrip()
+            if not head:
+                return
+            self.sse = head.startswith(_SSE_START)
+            if not self.sse:
+                if len(self._body) > self.limit:
+                    del self._body[self.limit:]
+                    self.truncated = True
+                return
+            chunk, self._body = bytes(self._body), bytearray()
+        if self.sse:
+            self._feed_sse(chunk)
+        else:
+            self._keep_body(chunk)
+
+    def _keep_body(self, chunk: bytes) -> None:
+        room = self.limit - len(self._body)
+        if len(chunk) > room:
+            self.truncated = True
+        if room > 0:
+            self._body += chunk[:room]
+
+    def _feed_sse(self, chunk: bytes) -> None:
+        if self._skip_line:               # 正在丢弃超长的一行：丢到这一行的换行符为止
+            nl = chunk.find(b"\n")
+            if nl < 0:
+                return
+            chunk, self._skip_line = chunk[nl + 1:], False
+        end = chunk.rfind(b"\n")
+        if end < 0:
+            self._append_line(chunk)
+            return
+        self._line += chunk[:end]
+        lines = bytes(self._line).split(b"\n")
+        self._line = bytearray()
+        for line in lines:
+            self._handle_line(line)
+        self._append_line(chunk[end + 1:])
+
+    def _append_line(self, part: bytes) -> None:
+        if self._skip_line:
+            return
+        if len(self._line) + len(part) > self.limit:
+            self._line, self._skip_line, self._drop_event, self.truncated = bytearray(), True, True, True
+            return
+        self._line += part
+
+    def _handle_line(self, line: bytes) -> None:
+        if line.endswith(b"\r"):
+            line = line[:-1]
+        if not line:
+            self._dispatch()
+        elif line.startswith(b"data:"):
+            v = line[5:]
+            v = v[1:] if v.startswith(b" ") else v
+            self._data_len += len(v)
+            if self._data_len > self.limit:
+                self._drop_event, self.truncated = True, True
+            if not self._drop_event:
+                self._data.append(v)
+
+    def _dispatch(self) -> None:
+        data, drop = self._data, self._drop_event
+        self._data, self._data_len, self._drop_event = [], 0, False
+        if drop or not data:
+            return
+        text = b"\n".join(data).decode("utf-8", errors="replace")
+        if text.strip() == "[DONE]":
+            return
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            return
+        for m in extract_response_models(obj):
+            self._models.setdefault(m, None)
+
+    # ---- 输出
+
+    def finish(self) -> list[str]:
+        """正文收完（或连接中断）时调用，返回目前为止找到的模型名。可以重复调用。"""
+        if self.sse is None and self._body:
+            self.sse = bytes(self._body).lstrip().startswith(_SSE_START)
+            if self.sse:
+                body, self._body = bytes(self._body), bytearray()
+                self._feed_sse(body)
+        if self.sse:
+            if self._line and not self._skip_line:
+                line, self._line = bytes(self._line), bytearray()
+                for part in line.split(b"\n"):
+                    self._handle_line(part)
+            self._dispatch()
+        elif self._body:
+            body, self._body = bytes(self._body), bytearray()
+            for m in collect_response_models(parse_payloads(body, self.content_type)):
+                self._models.setdefault(m, None)
+        return list(self._models)
+
+
 # ---------------------------------------------------------------- 判定
 
 @dataclass

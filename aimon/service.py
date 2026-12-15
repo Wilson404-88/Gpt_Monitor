@@ -51,12 +51,15 @@ def ca_files(cert_dir: str | Path) -> tuple[Path, Path, Path]:
 
 def ensure_ca(cert_dir: str | Path) -> Path:
     """生成（或复用）根证书，并生成「常用根证书 + 监控根证书」的合并文件，供 Python / Rust CLI 使用。"""
-    from mitmproxy.certs import CertStore
     import certifi
 
-    Path(cert_dir).mkdir(parents=True, exist_ok=True)
-    CertStore.from_store(Path(cert_dir), CA_NAME, 2048)
-    pem, _, bundle = ca_files(cert_dir)
+    d = Path(cert_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    pem, cer, bundle = ca_files(d)
+    if not ((d / f"{CA_NAME}-ca.pem").exists() and pem.exists() and cer.exists()):
+        # 只在第一次生成证书时加载 mitmproxy（托盘进程因此常驻多占约 6 MB）；之后由 mitmdump 子进程读取
+        from mitmproxy.certs import CertStore
+        CertStore.from_store(d, CA_NAME, 2048)
     data = Path(certifi.where()).read_text(encoding="utf-8") + "\n# AI Monitor\n" + pem.read_text(encoding="utf-8")
     if not bundle.exists() or bundle.read_text(encoding="utf-8") != data:
         bundle.write_text(data, encoding="utf-8")

@@ -153,6 +153,11 @@ codex ...                    # 之后在这个窗口里运行的程序都会经�
 - 「检测命令行工具」写入的是用户级环境变量。程序被强制结束（没有正常退出）时，这些变量会残留并指向已经不存在的 8899 端口，新开的终端里 CLI 会连不上。重新启动托盘程序，或执行 `run_monitor.py restore-proxy` 即可恢复。`SSL_CERT_FILE` 指向的合并证书文件包含常用根证书，但不包含公司内网自签的根证书；如果某个 CLI 依赖这类证书，开启此项后它可能报证书错误，此时请关掉此项。
 - Clash 用 TUN 模式时，本工具的出口流量会被 TUN 接管，正常可用；但没有指向本工具的程序会直接进 TUN，不会被监控。
 - 上游代理只支持 HTTP 代理（Clash 的 mixed 端口可以）。纯 SOCKS 上游会退化为直连，并给出警告。
+- 托盘程序禁用了输入法：搜狗等输入法会把自己的模块注入到有窗口的进程里，常驻多占 30 MB 以上。本程序的输入框只需要填写域名、端口、模型名，用英文输入即可。
+
+## 资源占用
+
+用 `tests\bench_memory.py` 测量（打包版，私有内存）：托盘进程空闲约 35 MB，打开窗口后约 40 MB；监控子进程空闲约 65 MB。经过监控的非 AI 流量（页面资源、上传下载）一律流式转发，不在内存里缓存；AI 回复边转发边解析，只缓存未收完的一个事件；长连接 WebSocket 不保留历史消息。因此下载几百 MB 的文件、长时间对话时，子进程内存基本不变（基准测试中峰值约 110 MB）。
 
 ## 测试
 
@@ -162,6 +167,7 @@ codex ...                    # 之后在这个窗口里运行的程序都会经�
 .venv\Scripts\python.exe tests\e2e_sysproxy_test.py    # 会真实修改系统代理约 20 秒，结束后写回
 .venv\Scripts\python.exe tests\e2e_tray_test.py        # 托盘程序进程内测试（系统设置用模拟），会短暂出现图标和窗口
 .venv\Scripts\python.exe tests\e2e_frozen_test.py      # 测试打包好的 dist\AIMonitor\AIMonitor.exe（先运行 build.ps1）
+.venv\Scripts\python.exe tests\bench_memory.py         # 内存基准：打包版托盘和子进程在固定负载下的内存（--source 测源码版）
 ```
 
 ## 构建与发布
