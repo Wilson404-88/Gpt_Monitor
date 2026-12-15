@@ -1,0 +1,13 @@
+* text=auto
+*.py text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.spec text eol=lf
+*.yml text eol=lf
+# Windows 脚本保持 CRLF，PowerShell 5.1 / cmd / Inno Setup 才能正确读取
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.iss text eol=crlf
+*.isl text eol=crlf
+*.ico binary

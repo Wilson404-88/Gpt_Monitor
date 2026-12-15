@@ -1,0 +1,65 @@
+# 推送 v* 标签（例如 v1.0.0）时：跑单元测试 → 打包 exe / zip / 安装程序 → 创建 GitHub Release 并上传。
+# 标签版本必须和 aimon/__init__.py 里的 __version__ 一致。
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          .venv\Scripts\python.exe -m pip install --upgrade pip
+          .venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+
+      - name: Check version matches tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $ver = (.venv\Scripts\python.exe -c "import aimon; print(aimon.__version__)").Trim()
+          if ("v$ver" -ne "${{ github.ref_name }}") { throw "标签 ${{ github.ref_name }} 与 __version__ $ver 不一致" }
+
+      - name: Unit tests
+        shell: pwsh
+        run: .venv\Scripts\python.exe -m unittest tests.test_units -v
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+
+      - name: Build
+        shell: pwsh
+        run: .\build.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AIMonitor
+          path: |
+            dist/*.zip
+            dist/*.exe
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            dist/*.zip
+            dist/*.exe

@@ -1,0 +1,35 @@
+{
+  "_说明": "各项含义见 README.md；以 _ 开头的键是注释，会被忽略",
+  "listen_host": "127.0.0.1",
+  "listen_port": 8899,
+  "upstream_proxy": "auto",
+  "upstream_auth": "",
+  "set_system_proxy": true,
+  "keep_system_proxy": true,
+  "cli_env": false,
+  "intercept_hosts": [
+    "api.openai.com",
+    "chatgpt.com",
+    "chat.openai.com",
+    "*.openai.azure.com"
+  ],
+  "_intercept_hosts": "用第三方中转站时把它的域名加进上面的列表，例如 \"api.example.com\" 或 \"relay.example.com:3000\"",
+  "rules": {
+    "allow_snapshot_suffix": true,
+    "unverifiable_request_models": [
+      "auto"
+    ],
+    "aliases": {}
+  },
+  "_aliases": "例：{\"gpt-4o\": [\"gpt-4o-*\"]} 表示请求 gpt-4o 时回复 gpt-4o-任意后缀 都算一致",
+  "notify": {
+    "toast": true,
+    "popup": false,
+    "on_missing_response_model": false,
+    "dedupe_seconds": 60
+  },
+  "log_dir": "logs",
+  "cert_dir": "certs",
+  "debug_dump": false,
+  "gpt_model_pattern": "^(ft:)?(openai/)?(gpt|chatgpt|o\\d|codex|text-davinci|davinci|babbage|computer-use)"
+}
