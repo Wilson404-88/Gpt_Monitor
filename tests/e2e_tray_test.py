@@ -71,6 +71,7 @@ def main() -> int:
     reg = {"s": sysproxy.ProxySettings(1, "127.0.0.1:7890", "localhost;127.*", "")}
     env = {"PATH": ("x", 2)}
     autostart = {"on": False}
+    runonce: dict = {"cmd": None}
     notes: list[tuple[str, str]] = []
 
     def fake_set_env(values):
@@ -88,6 +89,7 @@ def main() -> int:
         mock.patch.object(tray_app, "autostart_enabled", side_effect=lambda: autostart["on"]),
         mock.patch.object(tray_app, "set_autostart", side_effect=lambda on: autostart.__setitem__("on", on)),
         mock.patch.object(tray_app.TrayApp, "_send_notify", lambda self, t, b: notes.append((t, b))),
+        mock.patch.object(tray_app.svc, "_set_runonce", side_effect=lambda cmd: runonce.__setitem__("cmd", cmd)),
     ]
     for p in patches:
         p.start()
@@ -132,6 +134,7 @@ def main() -> int:
             check(wait_for(lambda: app.service.running and idle(), 45, "服务启动"), "托盘启动后监控服务运行")
             check(app.icon is not None and app.icon.visible, "托盘图标已显示")
             check(ours(), "系统代理指向本工具")
+            check("--restore" in (runonce["cmd"] or ""), f"接管期间登记了登录时恢复项：{runonce['cmd']}")
             check(wait_for(lambda: app.cert_win is not None and app.cert_win.winfo_exists(), 10, "证书引导窗口"),
                   "根证书未安装时自动弹出安装引导")
             grab(app.cert_win, "cert_guide.png")
@@ -233,6 +236,7 @@ def main() -> int:
     app.run()           # 主线程跑 tk，直到 _quit
     check(not app.service.running, "退出后服务已停止")
     check(not ours() and reg["s"].server == "127.0.0.1:7890" and reg["s"].flags == 1, "退出后系统代理恢复原样")
+    check(runonce["cmd"] is None, "正常退出后删除了登录时恢复项")
     check(app.service.child is None, "mitmdump 已结束")
     err = ROOT / "logs" / "tray_error.log"
     check(not err.exists() or err.stat().st_size == 0, f"没有未处理异常（{err}）")

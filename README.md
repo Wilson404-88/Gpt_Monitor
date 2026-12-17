@@ -99,6 +99,20 @@ cd <项目目录>
 3. 运行期间每 1.5 秒检查一次系统代理。你在 Clash 里打开或关闭系统代理时，Clash 会改写系统代理，本工具会跟着切换上游（打开 → 走 Clash，关闭 → 直连），然后重新接管。
 4. 按 Ctrl+C、关闭窗口或注销时恢复成你最后一次的系统代理设置。如果程序被强制结束，没来得及恢复，可以重新启动程序（它会按备份识别原设置），或执行 `run_monitor.py restore-proxy`，系统代理和环境变量都会按 `state\` 里的备份恢复。
 
+### 与 Clash 等本机代理一起使用
+
+| 情况 | 本工具的处理 |
+|---|---|
+| Clash 开了系统代理（`127.0.0.1:7890` 或 `http=…;https=…` 分协议写法） | 把它作为上游；`localhost` 自动换成 `127.0.0.1`，避免每个连接先试 IPv6 多等 2 秒 |
+| Clash Verge 等使用 PAC 模式 | 用 Windows 自带的 WinHTTP 执行 PAC 脚本，按 `api.openai.com` 求出应走的代理作为上游；PAC 说直连就直连 |
+| 运行中打开 / 关闭 Clash 的系统代理、切换端口 | 1.5 秒内跟随新的上游并重新接管 |
+| Clash 退出或崩溃，但系统代理没被改回（上游端口没人监听） | 约 10 秒内临时改为直连并通知，浏览器继续上网；Clash 重新启动后自动切回。设置里手动指定的上游只提醒、不改直连 |
+| 退出本工具时，要恢复的 Clash 端口已经没人监听 | 不恢复到这个死端口：关闭「使用代理服务器」开关（地址保留），浏览器直接上网；下次在 Clash 里打开系统代理即可 |
+| 别的程序只关掉了代理开关、地址仍是本工具 | 不把本工具的地址当成你的设置保存，退出后不会留下指向 8899 的死地址 |
+| 断电、蓝屏、进程被强制结束 | 接管期间在当前用户的 `RunOnce` 里登记一条恢复命令，下次登录时如果系统代理仍指向本工具就按备份恢复；托盘程序在运行时不做任何事 |
+| Clash TUN 模式 | 不需要处理：本工具的出口流量会被 TUN 接管 |
+| Clash 当前节点连不上 OpenAI（例如部分香港节点），日志里是「请求失败 / 连接异常」 | 这不是本工具的问题：不开本工具时浏览器经这个节点同样打不开。日志原因里会提示经过了哪个上游代理，请在 Clash 里给 OpenAI 换一个能用的节点 |
+
 常用参数：`--no-system-proxy`（不改系统代理，只给 CLI 用）、`--upstream http://127.0.0.1:7890`（指定上游）、`--upstream none`（强制直连）、`--port 8899`。
 
 ### CLI 和脚本
@@ -152,7 +166,8 @@ codex ...                    # 之后在这个窗口里运行的程序都会经�
 - 如果 Clash 开启了「系统代理守卫」之类会把系统代理反复改回的功能，本工具会在检测到三次相同的改回后停止抢占，并发通知提醒，此时浏览器流量不经过监控。请关掉守卫功能。
 - 「检测命令行工具」写入的是用户级环境变量。程序被强制结束（没有正常退出）时，这些变量会残留并指向已经不存在的 8899 端口，新开的终端里 CLI 会连不上。重新启动托盘程序，或执行 `run_monitor.py restore-proxy` 即可恢复。`SSL_CERT_FILE` 指向的合并证书文件包含常用根证书，但不包含公司内网自签的根证书；如果某个 CLI 依赖这类证书，开启此项后它可能报证书错误，此时请关掉此项。
 - Clash 用 TUN 模式时，本工具的出口流量会被 TUN 接管，正常可用；但没有指向本工具的程序会直接进 TUN，不会被监控。
-- 上游代理只支持 HTTP 代理（Clash 的 mixed 端口可以）。纯 SOCKS 上游会退化为直连，并给出警告。
+- 上游代理只支持 HTTP 代理（Clash 的 mixed 端口、`port` 端口都可以）。只开了 SOCKS 端口时会退化为直连，并给出警告。
+- 托盘程序被任务管理器强制结束时，系统代理会一直指向已经不存在的 8899，浏览器断网，直到重新打开 AI Monitor 或下次登录（`RunOnce` 恢复项）。立即恢复：重新打开 AI Monitor 再退出，或在「设置 → 网络 → 代理」里关掉「使用代理服务器」。
 - 托盘程序禁用了输入法：搜狗等输入法会把自己的模块注入到有窗口的进程里，常驻多占 30 MB 以上。本程序的输入框只需要填写域名、端口、模型名，用英文输入即可。
 
 ## 资源占用
@@ -164,7 +179,8 @@ codex ...                    # 之后在这个窗口里运行的程序都会经�
 ```powershell
 .venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"   # 单元测试
 .venv\Scripts\python.exe tests\e2e_test.py             # 假 OpenAI 服务器 + 假上游代理 + 真实启动，不改系统设置
-.venv\Scripts\python.exe tests\e2e_sysproxy_test.py    # 会真实修改系统代理约 20 秒，结束后写回
+.venv\Scripts\python.exe tests\e2e_sysproxy_test.py    # 会真实修改系统代理约 1 分钟，结束后写回（先退出正在运行的 AI Monitor）
+.venv\Scripts\python.exe tests\e2e_clash_test.py <clash 或 mihomo 内核 exe>   # 经真实 Clash 内核的链路测试，用临时配置，不改系统代理
 .venv\Scripts\python.exe tests\e2e_tray_test.py        # 托盘程序进程内测试（系统设置用模拟），会短暂出现图标和窗口
 .venv\Scripts\python.exe tests\e2e_frozen_test.py      # 测试打包好的 dist\AIMonitor\AIMonitor.exe（先运行 build.ps1）
 .venv\Scripts\python.exe tests\bench_memory.py         # 内存基准：打包版托盘和子进程在固定负载下的内存（--source 测源码版）

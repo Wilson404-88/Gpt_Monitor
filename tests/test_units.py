@@ -175,10 +175,42 @@ class ProxyHelpersTest(unittest.TestCase):
         self.assertEqual(up(P(3, "http=127.0.0.1:1;https=127.0.0.1:2")), ("http://127.0.0.1:2", None))
         self.assertEqual(up(P(1, "127.0.0.1:7890"))[0], None)
         self.assertIsNone(up(P(3, "socks=127.0.0.1:1080"))[0])
-        self.assertIsNone(up(P(5, "", "", "http://x/pac"))[0])
+        self.assertEqual(up(P(3, "localhost:7890"))[0], "http://127.0.0.1:7890")     # 避免 ::1 回退的 2 秒
+        with mock.patch.object(sysproxy, "pac_proxy_for", return_value=(None, "读取失败")):
+            self.assertIsNone(up(P(5, "", "", "http://x/pac"))[0])
+            # PAC 失败但手动代理也开着：用手动代理（与 Windows 的优先级一致）
+            self.assertEqual(up(P(7, "127.0.0.1:7890", "", "http://x/pac"))[0], "http://127.0.0.1:7890")
+        with mock.patch.object(sysproxy, "pac_proxy_for", return_value=("127.0.0.1:7897", None)):
+            self.assertEqual(up(P(5, "", "", "http://x/pac")), ("http://127.0.0.1:7897", None))
+        with mock.patch.object(sysproxy, "pac_proxy_for", return_value=(None, None)):
+            self.assertEqual(up(P(7, "127.0.0.1:7890", "", "http://x/pac")), (None, None))   # PAC 说直连
+
+    def test_dead_local_proxy(self):
+        import socket
+        P = sysproxy.ProxySettings
+        live = socket.socket()
+        live.bind(("127.0.0.1", 0))
+        live.listen()
+        self.addCleanup(live.close)
+        lp = live.getsockname()[1]
+        tmp = socket.socket()
+        tmp.bind(("127.0.0.1", 0))
+        dp = tmp.getsockname()[1]
+        tmp.close()                                    # 这个端口现在没有人监听
+        self.assertIsNone(sysproxy.dead_local_proxy(P(3, f"127.0.0.1:{lp}")))
+        self.assertEqual(sysproxy.dead_local_proxy(P(3, f"127.0.0.1:{dp}")), f"127.0.0.1:{dp}")
+        self.assertEqual(sysproxy.dead_local_proxy(P(3, f"localhost:{dp}")), f"localhost:{dp}")
+        self.assertIsNone(sysproxy.dead_local_proxy(P(1, f"127.0.0.1:{dp}")))        # 开关关着：无所谓
+        self.assertIsNone(sysproxy.dead_local_proxy(P(3, f"proxy.corp.example:{dp}")))   # 非本机不探测
+        s, note = svc.safe_restore_settings(P(3, f"127.0.0.1:{dp}", "localhost", ""))
+        self.assertEqual((s.proxy_enabled, s.server, s.bypass), (False, f"127.0.0.1:{dp}", "localhost"))
+        self.assertIn("没有程序在运行", note)
+        s, note = svc.safe_restore_settings(P(3, f"127.0.0.1:{lp}"))
+        self.assertTrue(s.proxy_enabled and note is None)
 
     def test_points_to(self):
         P = sysproxy.ProxySettings
+        self.assertTrue(sysproxy.points_to(P(3, "[::1]:8899"), "127.0.0.1", 8899))
         self.assertTrue(sysproxy.points_to(P(3, "127.0.0.1:8899"), "127.0.0.1", 8899))
         self.assertTrue(sysproxy.points_to(P(3, "http=localhost:8899;https=localhost:8899"), "127.0.0.1", 8899))
         self.assertFalse(sysproxy.points_to(P(1, "127.0.0.1:8899"), "127.0.0.1", 8899))
@@ -199,6 +231,62 @@ class ProxyHelpersTest(unittest.TestCase):
         b = "localhost;127.*;myrelay.example.net:3000;*.openai.com;www.example.org;<local>"
         out = run_monitor.filter_bypass(b, ["api.openai.com", "myrelay.example.net:3000"])
         self.assertEqual(out, "localhost;127.*;www.example.org;<local>")
+
+
+class PacTest(unittest.TestCase):
+    """用 Windows 自带的 WinHTTP 真实执行 PAC 脚本（格式取自 Clash Verge 的默认 PAC）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        scripts = {
+            "/verge.pac": 'function FindProxyForURL(url, host) { return "PROXY 127.0.0.1:7897; SOCKS5 127.0.0.1:7897; DIRECT;"; }',
+            "/split.pac": 'function FindProxyForURL(url, host) { if (dnsDomainIs(host, ".cn")) return "DIRECT";'
+                          ' if (shExpMatch(host, "*openai.com")) return "PROXY 127.0.0.1:7890"; return "DIRECT"; }',
+            "/direct.pac": 'function FindProxyForURL(url, host) { return "DIRECT"; }',
+            "/socks.pac": 'function FindProxyForURL(url, host) { return "SOCKS5 127.0.0.1:7891"; }',
+        }
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                path, _, query = self.path.partition("?")
+                body = scripts.get(path, "").encode()
+                self.send_response(200 if body else 404)
+                if query != "bare":
+                    self.send_header("Content-Type", "application/x-ns-proxy-autoconfig")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+
+    def setUp(self):
+        sysproxy._pac_cache.clear()
+
+    @unittest.skipUnless(sys.platform == "win32", "WinHTTP")
+    def test_pac_scripts(self):
+        P = sysproxy.ProxySettings
+        self.assertEqual(sysproxy.pac_proxy_for(self.base + "/verge.pac"), ("127.0.0.1:7897", None))
+        self.assertEqual(sysproxy.pac_proxy_for(self.base + "/split.pac"), ("127.0.0.1:7890", None))
+        self.assertEqual(sysproxy.pac_proxy_for(self.base + "/direct.pac"), (None, None))
+        self.assertIsNone(sysproxy.pac_proxy_for(self.base + "/socks.pac")[0])   # WinHTTP 不支持 SOCKS，按直连
+        # 服务器不给 PAC 的 Content-Type 时 WinHTTP 报错 12166，兜底直接读脚本里唯一的 PROXY
+        self.assertEqual(sysproxy.pac_proxy_for(self.base + "/verge.pac?bare"), ("127.0.0.1:7897", None))
+        proxy, err = sysproxy.pac_proxy_for(self.base + "/missing.pac")
+        self.assertIsNone(proxy)
+        self.assertTrue(err)
+        self.assertEqual(sysproxy.upstream_from_settings(P(5, "", "", self.base + "/verge.pac")),
+                         ("http://127.0.0.1:7897", None))
 
 
 class ConsoleEncodingTest(unittest.TestCase):
@@ -293,6 +381,8 @@ class ServiceTestBase(unittest.TestCase):
         mock.patch.object(userenv, "set_values", side_effect=self._set_env).start()
         mock.patch.object(svc, "ensure_ca", lambda d: None).start()
         mock.patch.dict("os.environ", {}, clear=True).start()
+        self.alive = {7890}         # 模拟哪些本机端口有程序在监听（Clash 是否在运行）
+        mock.patch.object(sysproxy, "tcp_reachable", side_effect=lambda h, p, t=2.0: p in self.alive).start()
         self.addCleanup(mock.patch.stopall)
         self.sup = svc.MonitorService(cfg_path)
         self.starts = []
@@ -357,6 +447,118 @@ class WatchdogTest(ServiceTestBase):
         u = self.sup._initial_user_proxy()
         self.assertEqual(u.server, "127.0.0.1:7890")
         self.assertEqual(self.sup.resolve_upstream(u), "http://127.0.0.1:7890")
+
+    def test_exit_after_clash_killed_keeps_browser_online(self):
+        # 跟随了 Clash 之后 Clash 被强制结束（没来得及关系统代理），再退出本工具：不能把系统代理恢复到死端口
+        sup = self.sup
+        self.env.pop("HTTPS_PROXY")
+        sup.start()
+        self.reg = sysproxy.ProxySettings(3, "127.0.0.1:7890", "localhost", "")
+        sup.watch_tick()
+        self.alive.clear()
+        sup.stop()
+        self.assertFalse(self.reg.proxy_enabled)
+        self.assertEqual(self.reg.server, "127.0.0.1:7890")    # 地址保留，下次打开 Clash 即可
+
+    def test_exit_restores_clash_when_alive(self):
+        sup = self.sup
+        sup.start()
+        self.reg = sysproxy.ProxySettings(3, "127.0.0.1:7890", "localhost", "")
+        sup.watch_tick()
+        sup.stop()
+        self.assertEqual((self.reg.flags, self.reg.server), (3, "127.0.0.1:7890"))
+
+    def test_switch_off_keeps_real_address(self):
+        # 其他程序只关掉了「使用代理服务器」开关，地址还是本工具：不能把本工具的地址当成用户设置保存
+        sup = self.sup
+        self.reg = sysproxy.ProxySettings(3, "127.0.0.1:7890", "localhost", "")
+        sup.start()
+        self.reg = sysproxy.ProxySettings(1, "127.0.0.1:8899", "localhost", "")
+        sup.watch_tick()
+        self.assertEqual(sup.user_proxy.server, "127.0.0.1:7890")
+        sup.stop()
+        self.assertEqual((self.reg.flags, self.reg.server), (1, "127.0.0.1:7890"))
+
+    def test_stale_self_address_on_start(self):
+        # 旧版本留下的「开关关着、地址是本工具」：启动时换回备份里的真实地址
+        self.reg = sysproxy.ProxySettings(1, "127.0.0.1:8899", "localhost", "")
+        self.sup.state_dir.mkdir(parents=True, exist_ok=True)
+        self.sup.proxy_backup.write_text(json.dumps(sysproxy.ProxySettings(1, "127.0.0.1:7890", "x", "").to_dict()))
+        self.assertEqual(self.sup._initial_user_proxy().server, "127.0.0.1:7890")
+        self.sup.proxy_backup.unlink()
+        self.sup.user_proxy = None
+        self.assertEqual(self.sup._initial_user_proxy().server, "")     # 没有备份：清空，不留死地址
+
+    def test_clash_dies_falls_back_to_direct_and_back(self):
+        # 自动模式：Clash 被关掉（系统代理没改回）→ 临时直连，浏览器继续上网；Clash 回来 → 切回
+        sup = self.sup
+        warns = []
+        sup._warn = warns.append
+        self.reg = sysproxy.ProxySettings(3, "127.0.0.1:7890", "localhost", "")
+        sup.start()
+        self.assertEqual(self.starts, ["http://127.0.0.1:7890"])
+        sup.check_upstream()
+        self.assertEqual(warns, [])
+        self.alive.clear()
+        sup.check_upstream()
+        sup.check_upstream()
+        self.assertEqual(self.starts, ["http://127.0.0.1:7890", None])
+        self.assertEqual(len(warns), 1)
+        self.assertEqual(sup.status()["upstream_fallback"], "http://127.0.0.1:7890")
+        sup.watch_tick()                         # 系统代理没变：保持临时直连
+        self.assertEqual(self.starts[-1], None)
+        self.alive.add(7890)
+        sup.check_upstream()
+        self.assertEqual(self.starts[-1], "http://127.0.0.1:7890")
+        self.assertIsNone(sup.status()["upstream_fallback"])
+        sup.stop()
+        self.assertEqual((self.reg.flags, self.reg.server), (3, "127.0.0.1:7890"))
+
+    def test_fallback_then_user_changes_proxy(self):
+        sup = self.sup
+        sup._warn = lambda m: None
+        self.reg = sysproxy.ProxySettings(3, "127.0.0.1:7890", "localhost", "")
+        sup.start()
+        self.alive.clear()
+        sup.check_upstream()
+        self.alive.add(7897)
+        self.reg = sysproxy.ProxySettings(3, "127.0.0.1:7897", "localhost", "")   # 换了个代理软件 / 端口
+        sup.watch_tick()
+        self.assertEqual(self.starts[-1], "http://127.0.0.1:7897")
+        self.assertIsNone(sup._fallback_from)
+        sup.stop()
+
+    def test_manual_upstream_only_warns(self):
+        update_config(self.cfg_path, {"upstream_proxy": "http://127.0.0.1:7890"})
+        sup = svc.MonitorService(self.cfg_path)
+        starts = []
+        sup._start_child = lambda up: (starts.append(up), setattr(sup, "upstream", up))
+        sup._stop_child = lambda: None
+        sup._ensure_port_free = lambda: None
+        warns = []
+        sup._warn = warns.append
+        sup.running = True
+        sup.upstream = "http://127.0.0.1:7890"
+        self.alive.clear()
+        sup.check_upstream()
+        sup.check_upstream()
+        self.assertEqual((starts, len(warns)), ([], 1))       # 不改直连，只提醒一次
+        self.alive.add(7890)
+        sup.check_upstream()
+        self.assertFalse(sup._upstream_down)
+
+    def test_restore_from_backup_only_when_still_ours(self):
+        st = self.sup.state_dir
+        st.mkdir(parents=True, exist_ok=True)
+        bk = json.dumps(sysproxy.ProxySettings(3, "127.0.0.1:7890", "x", "").to_dict())
+        (st / "proxy_backup.json").write_text(bk)
+        self.reg = sysproxy.ProxySettings(3, "127.0.0.1:7897", "y", "")      # 用户已改成别的代理
+        svc.restore_from_backup(st, ("127.0.0.1", 8899))
+        self.assertEqual(self.reg.server, "127.0.0.1:7897")
+        (st / "proxy_backup.json").write_text(bk)
+        self.reg = sysproxy.ProxySettings(3, "127.0.0.1:8899", "y", "")      # 仍指向本工具（异常退出）
+        svc.restore_from_backup(st, ("127.0.0.1", 8899))
+        self.assertEqual((self.reg.flags, self.reg.server), (3, "127.0.0.1:7890"))
 
     def test_env_upstream_when_system_proxy_off(self):
         # 系统代理关着，但用户环境变量里有 HTTPS_PROXY=7890：上游用它

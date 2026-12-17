@@ -64,7 +64,8 @@ def _enable_ansi() -> None:
 
 
 def cmd_restore(cfg: dict) -> int:
-    done = svc.restore_from_backup(Path(cfg["_config_path"]).parent / "state")
+    done = svc.restore_from_backup(Path(cfg["_config_path"]).parent / "state",
+                                   (cfg["listen_host"], int(cfg["listen_port"])))
     for msg in done:
         log(msg)
     if not done:

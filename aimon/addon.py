@@ -35,6 +35,19 @@ _RESET = "\033[0m"
 CHATGPT_LINK_SECONDS = 120
 
 
+def _upstream_hint() -> str:
+    """经上游代理（Clash 等）时连接失败，多半是代理节点连不上目标（例如不支持 OpenAI 的地区节点）。"""
+    try:
+        modes = ctx.options.mode
+    except (AttributeError, KeyError):
+        return ""
+    for m in ([modes] if isinstance(modes, str) else modes or []):
+        if str(m).startswith("upstream:"):
+            return (f"；经上游代理 {str(m)[len('upstream:'):]} 连接目标失败，可能是代理节点无法访问该网站"
+                    "（例如部分香港节点不支持 OpenAI），请在代理软件里换一个节点")
+    return ""
+
+
 def _stream_decoder(enc: str):
     """返回逐块解压的函数；不支持流式解压的编码返回 None（改为先存原文、结束时整体解压）。"""
     if enc in ("", "identity", "none"):
@@ -254,7 +267,7 @@ class AIModelMonitor:
         elif by_client:
             verdict = gr.Verdict("incomplete", f"客户端在收到模型信息前关闭了连接（{msg}），常见于手动停止生成或关闭页面")
         else:
-            verdict = gr.Verdict("error", f"连接异常：{msg}")
+            verdict = gr.Verdict("error", f"连接异常：{msg}{_upstream_hint()}")
         self._report(info, verdict, models)
 
     # ------------------------------------------------------------ WebSocket（Responses API 的 WebSocket 传输）

@@ -33,6 +33,8 @@ GUARD_WINDOW = 180         # 秒
 CRASH_LIMIT = 3            # 5 分钟内 mitmdump 崩溃这么多次就停止
 CREATE_NO_WINDOW = 0x08000000
 REG_SZ = 1
+RUNONCE_KEY = r"Software\Microsoft\Windows\CurrentVersion\RunOnce"
+RUNONCE_NAME = "AIMonitorRestoreProxy"
 
 CLI_ENV_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "NODE_USE_ENV_PROXY",
                  "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE")
@@ -111,15 +113,36 @@ def uninstall_ca(cert_dir: str | Path) -> int:
                            creationflags=CREATE_NO_WINDOW)
 
 
-def restore_from_backup(state_dir: str | Path) -> list[str]:
-    """异常退出（或卸载）后，按 state 目录里的备份恢复系统代理和用户环境变量。返回做了哪些事。"""
+def safe_restore_settings(s: sysproxy.ProxySettings) -> tuple[sysproxy.ProxySettings, str | None]:
+    """要恢复的系统代理如果指向一个已经没有程序监听的本机端口（例如 Clash 已被强制结束），
+    恢复后浏览器会断网：改为关闭「使用代理服务器」，地址和绕过列表保持原样。返回 (要写入的设置, 说明)。"""
+    dead = sysproxy.dead_local_proxy(s)
+    if dead is None:
+        return s, None
+    off = sysproxy.ProxySettings(s.flags & ~sysproxy.PROXY_TYPE_PROXY | sysproxy.PROXY_TYPE_DIRECT,
+                                 s.server, s.bypass, s.autoconfig)
+    return off, f"原来的系统代理 {dead} 已经没有程序在运行（代理软件可能已退出），为避免断网改为不使用代理"
+
+
+def restore_from_backup(state_dir: str | Path, listen: tuple[str, int] | None = None) -> list[str]:
+    """异常退出（或卸载、重启后）按 state 目录里的备份恢复系统代理和用户环境变量。返回做了哪些事。
+
+    给出 listen 时，只有系统代理此刻仍指向本工具才恢复（已被用户或其他软件改掉的不动）。
+    """
     state = Path(state_dir)
     done: list[str] = []
     f = state / "proxy_backup.json"
     if f.exists():
-        sysproxy.write(sysproxy.ProxySettings.from_dict(json.loads(f.read_text(encoding="utf-8"))))
+        try:
+            backup = sysproxy.ProxySettings.from_dict(json.loads(f.read_text(encoding="utf-8")))
+        except ValueError:
+            backup = None
+        cur = sysproxy.read()
+        if backup is not None and (listen is None or sysproxy.points_to(cur, *listen)):
+            s, note = safe_restore_settings(backup)
+            sysproxy.write(s)
+            done.append(note or "已按备份恢复系统代理")
         f.unlink()
-        done.append("已按备份恢复系统代理")
     f = state / "env_backup.json"
     if f.exists():
         orig = json.loads(f.read_text(encoding="utf-8"))
@@ -286,6 +309,12 @@ class MonitorService:
         self._child_log = None
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
+        self._last_seen: sysproxy.ProxySettings | None = None   # 上次看到的「非本工具」系统代理设置
+        self._upstream_down = False
+        self._fallback_from: str | None = None   # 上游（本机 Clash 等）连不上而临时改直连时，原来的上游
+        self._ticks = 0
+        # 托盘程序设置：异常断电等来不及恢复时，下次登录由 Windows 执行这条命令恢复系统代理（RunOnce）
+        self.restore_cmd: str | None = None
 
     # ---- 配置
 
@@ -325,6 +354,7 @@ class MonitorService:
             "running": self.running,
             "listen": f"{self.host}:{self.port}",
             "upstream": self.upstream,
+            "upstream_fallback": self._fallback_from,
             "sysproxy_active": self.sysproxy_active,
             "cli_env_active": self.cli_env_active,
             "gave_up": self.gave_up,
@@ -362,10 +392,12 @@ class MonitorService:
                 self.log("警告：" + warn)
             if url and not self._is_self(url):
                 return url
+            if user.pac_enabled and not warn:
+                return None            # PAC 明确让 OpenAI 直连
         for v in self._env_proxy_candidates():
             v = v.strip()
             if v and not v.lower().startswith("socks"):
-                v = v if "://" in v else "http://" + v
+                v = sysproxy.normalize_upstream(v)
                 if not self._is_self(v):
                     return v
         return None
@@ -468,7 +500,9 @@ class MonitorService:
             self.state_dir.mkdir(parents=True, exist_ok=True)
             self.pid_file.write_text(json.dumps({"pid": real, "port": self.port}), encoding="utf-8")
         self.log(f"监听 {self.host}:{self.port}，上游代理：{upstream or '直连'}")
-        if upstream and not _reachable(upstream):
+        # 自动识别出的本机上游连不上时由 check_upstream 处理（几秒后改直连并提醒），这里不重复提醒
+        if upstream and not (self._auto_upstream() and sysproxy.is_loopback(upstream)) and not _reachable(upstream):
+            self._upstream_down = True
             self._warn(f"上游代理 {upstream} 连不上，经由本工具的请求会失败，请确认代理软件已启动")
 
     def _stop_child(self) -> None:
@@ -498,6 +532,9 @@ class MonitorService:
             self._child_log = None
 
     def _restart_child(self, upstream: str | None) -> None:
+        if upstream is not None:            # 换成了一个真正的上游：之前的「临时直连」状态作废
+            self._fallback_from = None
+            self._upstream_down = False
         self._stop_child()
         self._ensure_port_free()
         self._start_child(upstream)
@@ -513,10 +550,24 @@ class MonitorService:
         except (OSError, ValueError):
             return None
 
+    def _sanitize(self, s: sysproxy.ProxySettings) -> sysproxy.ProxySettings:
+        """其他程序只关掉了「使用代理服务器」开关、地址仍是本工具时，不要把本工具的地址当成用户的设置保存，
+        否则以后用户在 Windows 设置里重新打开代理，会指向一个已不存在的端口。换回之前记录的真实地址。"""
+        if not sysproxy.server_points_to(s.server, self.host, self.port) and not (
+                self._prev_port and sysproxy.server_points_to(s.server, self.host, self._prev_port)):
+            return s
+        prev = self.user_proxy.server if self.user_proxy is not None else ""
+        if prev and sysproxy.server_points_to(prev, self.host, self.port):
+            prev = ""
+        return sysproxy.ProxySettings(s.flags, prev, s.bypass, s.autoconfig)
+
     def _initial_user_proxy(self) -> sysproxy.ProxySettings:
         cur = sysproxy.read()
         if not self._ours(cur):
-            return cur
+            backup = self._load_proxy_backup()
+            if backup is not None and sysproxy.server_points_to(cur.server, self.host, self.port):
+                self.user_proxy = backup       # 只是开关被关掉：沿用备份里的真实地址
+            return self._sanitize(cur)
         backup = self._load_proxy_backup()
         if backup is not None:
             self.log("系统代理仍指向本工具（上次可能异常退出），使用上次保存的原始设置")
@@ -540,6 +591,8 @@ class MonitorService:
         self._last_rewrite = None
         self._save_proxy_backup()
         self._take_over()
+        self._last_seen = None
+        self._update_runonce()
         self.log("系统代理已指向本工具（浏览器 / 桌面应用经过监控）")
 
     def _disable_sysproxy(self) -> None:
@@ -547,12 +600,14 @@ class MonitorService:
         try:
             cur = sysproxy.read()
             if self.user_proxy is not None and (self._ours(cur) or self._points_to_any_port(cur)):
-                sysproxy.write(self.user_proxy)
-                self.log("已恢复原系统代理设置")
+                s, note = safe_restore_settings(self.user_proxy)
+                sysproxy.write(s)
+                self.log(note or "已恢复原系统代理设置")
             self.proxy_backup.unlink(missing_ok=True)
         except OSError as e:
             self.log(f"恢复系统代理失败：{e}")
         self.sysproxy_active = False
+        self._update_runonce()
 
     def _points_to_any_port(self, s: sysproxy.ProxySettings) -> bool:
         """监听端口刚改过时，系统代理可能还指向旧端口。"""
@@ -575,14 +630,18 @@ class MonitorService:
         cur = sysproxy.read()
         if self._ours(cur):
             return
-        old_up = self.upstream
-        self.user_proxy = cur
-        self._save_proxy_backup()
-        new_up = self.resolve_upstream(cur)
-        if new_up != self.upstream:
-            self.log(f"系统代理已变化，上游代理 {old_up or '直连'} → {new_up or '直连'}，重启监控代理")
-            self._restart_child(new_up)
-            self.on_change()
+        if cur != self._last_seen:          # 没变化（例如已停止抢占）时不重复保存、不重复解析 PAC
+            self._last_seen = cur
+            old_up = self.upstream
+            self.user_proxy = self._sanitize(cur)
+            self._save_proxy_backup()
+            new_up = self.resolve_upstream(self.user_proxy)
+            if new_up != self.upstream or self._fallback_from:
+                self.log(f"系统代理已变化，上游代理 {old_up or '直连'} → {new_up or '直连'}，重启监控代理")
+                self._fallback_from = None
+                self._upstream_down = False
+                self._restart_child(new_up)
+                self.on_change()
         if not self.cfg["keep_system_proxy"] or self.gave_up:
             return
         now = time.monotonic()
@@ -610,6 +669,7 @@ class MonitorService:
             self.env_backup.write_text(json.dumps(orig, ensure_ascii=False, indent=2), encoding="utf-8")
         userenv.set_values({k: (v, REG_SZ) for k, v in cli_env_values(self.cfg).items()})
         self.cli_env_active = True
+        self._update_runonce()
         self.log("已写入用户环境变量（之后新开的终端里的 CLI 经过监控）")
 
     def _disable_cli_env(self) -> None:
@@ -623,6 +683,61 @@ class MonitorService:
                 self.log(f"恢复用户环境变量失败：{e}（备份在 {self.env_backup}）")
                 return
         self.cli_env_active = False
+        self._update_runonce()
+
+    # ---- 断电 / 蓝屏等来不及恢复时的兜底：下次登录时恢复
+
+    def _update_runonce(self) -> None:
+        if not self.restore_cmd or sys.platform != "win32":
+            return
+        try:
+            _set_runonce(self.restore_cmd if (self.sysproxy_active or self.cli_env_active) else None)
+        except OSError as e:
+            self.log(f"写入登录恢复项失败：{e}")
+
+    # ---- 上游代理（Clash 等）健康检查
+
+    def _auto_upstream(self) -> bool:
+        return str(self.cfg.get("upstream_proxy") or "auto").strip().lower() == "auto"
+
+    def check_upstream(self) -> None:
+        """上游是本机代理（Clash 等）时，定期确认它还在。
+
+        自动识别的上游连不上（例如 Clash 被关掉但系统代理没改回）：临时改为直连，浏览器可以继续上网，
+        端口恢复后切回。手动指定的上游只提醒，不改直连（避免本该走代理的流量直连出去）。
+        TCP 探测可能要 2 秒，在锁外做；改状态时在锁内复核上游没有被别的线程换掉。
+        """
+        target = self._fallback_from or self.upstream
+        if not target or not sysproxy.is_loopback(target):
+            return
+        hp = sysproxy.split_hostport(target)
+        ok = bool(hp) and sysproxy.tcp_reachable(hp[0], hp[1], 2.0)
+        with self.lock:
+            if not self.running or target != (self._fallback_from or self.upstream):
+                return
+            if self._fallback_from:
+                if ok:
+                    self.log(f"上游代理 {target} 已恢复，切回经由它转发")
+                    self._restart_child(target)
+                    self.on_change()
+                return
+            if ok:
+                if self._upstream_down:
+                    self._upstream_down = False
+                    self.log(f"上游代理 {target} 已恢复")
+                    self.on_change()
+                return
+            if self._auto_upstream():
+                self._restart_child(None)
+                self._fallback_from, self._upstream_down = target, True
+                self._warn(f"上游代理 {target} 连不上（代理软件可能已退出），已临时改为直连，浏览器可以继续上网；"
+                           "代理软件重新打开后自动切回")
+                self.on_change()
+            elif not self._upstream_down:
+                self._upstream_down = True
+                self._warn(f"上游代理 {target} 连不上（代理软件可能已退出或被关闭），经由本工具的请求会失败。"
+                           "重新打开代理软件即可，或在设置里把上游改为自动 / 直连")
+                self.on_change()
 
     # ---- 对外接口
 
@@ -637,6 +752,7 @@ class MonitorService:
             win = sys.platform == "win32"
             self.user_proxy = self._initial_user_proxy() if win else None
             self._crash_times.clear()
+            self._fallback_from, self._upstream_down = None, False
             self._start_child(self.resolve_upstream(self.user_proxy))
             self.running = True
             try:
@@ -726,6 +842,9 @@ class MonitorService:
                         continue
                     if self.sysproxy_active and sys.platform == "win32":
                         self.watch_tick()
+                self._ticks += 1
+                if self._ticks % 7 == 0 and self.running:     # 约每 10 秒；连接检测可能要 2 秒，放在锁外
+                    self.check_upstream()
             except Exception as e:  # noqa: BLE001  守护线程不能因单次异常退出
                 self._warn(f"后台检查出错：{e}")
 
@@ -764,6 +883,19 @@ class MonitorService:
             return 0
         finally:
             self.stop()
+
+
+def _set_runonce(cmd: str | None) -> None:
+    """写入（cmd 非空）或删除当前用户 RunOnce 里的恢复项。Windows 在下次登录时执行一次并自动删除。"""
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUNONCE_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if cmd:
+            winreg.SetValueEx(k, RUNONCE_NAME, 0, winreg.REG_SZ, cmd)
+        else:
+            try:
+                winreg.DeleteValue(k, RUNONCE_NAME)
+            except FileNotFoundError:
+                pass
 
 
 def _port_free(host: str, port: int) -> bool:

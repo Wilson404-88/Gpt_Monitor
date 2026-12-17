@@ -141,6 +141,8 @@ class TrayApp:
         self.ui_q: queue.Queue = queue.Queue()
         self.service = svc.MonitorService(self.config_path, embedded=True,
                                           on_change=self.refresh, on_warning=self._on_warning)
+        exe, args = launcher()
+        self.service.restore_cmd = f'"{exe}" {args} --restore --config "{self.config_path}"'.replace("  ", " ")
         self.tail = LogTail(self.service.cfg["log_dir"])
         self.counts: Counter = Counter()
         self.unseen = 0
@@ -231,7 +233,10 @@ class TrayApp:
         parts.append("浏览器" if s["sysproxy_active"] else None)
         parts.append("命令行" if s["cli_env_active"] else None)
         scope = "、".join(p for p in parts if p) or "仅显式指向本代理的程序"
-        txt = f"● 监控中（{scope}）· 上游 {(s['upstream'] or '直连').split('://')[-1]}"
+        up = (s['upstream'] or '直连').split('://')[-1]
+        if s.get("upstream_fallback"):
+            up = f"直连（{s['upstream_fallback'].split('://')[-1]} 连不上，临时）"
+        txt = f"● 监控中（{scope}）· 上游 {up}"
         if s["gave_up"]:
             txt += " · 系统代理被抢回"
         return txt
@@ -494,6 +499,15 @@ def _single_instance() -> bool:
     return ctypes.get_last_error() != 183      # ERROR_ALREADY_EXISTS
 
 
+def _tray_running() -> bool:
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenMutexW.restype = ctypes.c_void_p
+    h = k.OpenMutexW(0x00100000, False, "Local\\AIMonitorTray")      # SYNCHRONIZE
+    if h:
+        k.CloseHandle(ctypes.c_void_p(h))
+    return bool(h)
+
+
 def run_mitmdump(args: list[str]) -> int:
     """打包后的监控子进程：和 .venv\\Scripts\\mitmdump.exe 等价。"""
     import os
@@ -503,10 +517,29 @@ def run_mitmdump(args: list[str]) -> int:
     return mitmdump(args) or 0
 
 
+def _clear_runonce() -> None:
+    try:
+        svc._set_runonce(None)
+    except OSError:
+        pass
+
+
+def restore(config_path: Path) -> int:
+    """断电 / 蓝屏 / 进程被强制结束后，下次登录由 Windows（RunOnce）调用：系统代理若还指向本工具则恢复。
+    托盘程序已经在运行（它会自己接管和恢复）时什么也不做。"""
+    if _tray_running():
+        return 0
+    cfg = load_config(config_path)
+    svc.restore_from_backup(Path(cfg["_config_path"]).parent / "state", (cfg["listen_host"], int(cfg["listen_port"])))
+    _clear_runonce()
+    return 0
+
+
 def cleanup(config_path: Path) -> int:
     """卸载程序调用：恢复系统代理和环境变量、取消开机启动、删除本工具的根证书。"""
     cfg = load_config(config_path)
-    svc.restore_from_backup(Path(cfg["_config_path"]).parent / "state")
+    svc.restore_from_backup(Path(cfg["_config_path"]).parent / "state", (cfg["listen_host"], int(cfg["listen_port"])))
+    _clear_runonce()
     try:
         if autostart_enabled():         # 只删指向本 exe 的启动项
             set_autostart(False)
@@ -536,9 +569,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
     ap.add_argument("--cleanup", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--restore", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
     if args.cleanup:
         return cleanup(Path(args.config))
+    if args.restore:
+        return restore(Path(args.config))
     if not _single_instance():
         ctypes.windll.user32.MessageBoxW(None, "AI Monitor 已经在运行，请在任务栏右下角的通知区域找到它。", APP, 0x40)
         return 0

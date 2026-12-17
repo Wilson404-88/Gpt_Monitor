@@ -2,7 +2,8 @@
 
     .venv\\Scripts\\python.exe tests\\e2e_sysproxy_test.py
 
-覆盖：启动接管系统代理 → 模拟 Clash 打开系统代理（改成另一个上游）→ 工具跟随新上游并重新接管 → 退出时恢复。
+覆盖：启动接管系统代理 → 模拟 Clash 打开系统代理（改成另一个上游）→ 工具跟随新上游并重新接管 → 退出时恢复；
+再启动一次 → 模拟 Clash 被强制结束（没来得及关系统代理）→ 临时改直连、请求仍成功 → 退出时不把系统代理恢复到死端口（浏览器仍能上网）。
 """
 from __future__ import annotations
 
@@ -74,14 +75,29 @@ def main() -> int:
     ours = lambda: sysproxy.points_to(sysproxy.read(), "127.0.0.1", pp)  # noqa: E731
     clash = sysproxy.ProxySettings(sysproxy.PROXY_TYPE_DIRECT | sysproxy.PROXY_TYPE_PROXY, f"127.0.0.1:{up_port}",
                                    orig.bypass or sysproxy.DEFAULT_BYPASS, orig.autoconfig)
-    proc = None
-    try:
-        proc = subprocess.Popen(
+    def launch(lines):
+        p = subprocess.Popen(
             [sys.executable, str(ROOT / "run_monitor.py"), "--config", str(cfg_path),
              "--mitm-arg=--set", f"--mitm-arg=ssl_verify_upstream_trusted_ca={test_ca}"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
-        threading.Thread(target=lambda: [out.append(l.decode("utf-8", "replace").rstrip()) for l in proc.stdout],
+        threading.Thread(target=lambda: [lines.append(l.decode("utf-8", "replace").rstrip()) for l in p.stdout],
                          daemon=True).start()
+        return p
+
+    def finish(p):
+        p.send_signal(signal.CTRL_BREAK_EVENT)
+        try:
+            p.wait(20)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            failures.append("启动器没有退出")
+
+    out2: list[str] = []
+    proc = None
+    try:
+        # 从「系统代理关闭」开始（例如测试时开着 Clash 的系统代理）；结束时写回原设置
+        sysproxy.write(sysproxy.ProxySettings(sysproxy.PROXY_TYPE_DIRECT, orig.server, orig.bypass, ""))
+        proc = launch(out)
         check(wait_for(lambda: any("按 Ctrl+C 退出" in l for l in out), 40, "启动"), "启动")
         s = sysproxy.read()
         check(ours(), f"启动后系统代理指向本工具：{s.server}")
@@ -101,14 +117,29 @@ def main() -> int:
         check(f"localhost:{sp}" in up.connects, f"切换后流量经过新上游：{up.connects}")
     finally:
         if proc:
-            proc.send_signal(signal.CTRL_BREAK_EVENT)
-            try:
-                proc.wait(20)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                failures.append("启动器没有退出")
+            finish(proc)
         after = sysproxy.read()
         check(after.to_dict() == clash.to_dict(), "退出后恢复成「用户最后的设置」（即模拟的 Clash 设置）")
+        if after.to_dict() == clash.to_dict():
+            print("再次启动，随后模拟 Clash 被强制结束 …")
+            proc = launch(out2)
+            try:
+                check(wait_for(lambda: any("按 Ctrl+C 退出" in l for l in out2), 40, "启动"), "第二次启动")
+                check(ours() and any(f"上游代理：http://127.0.0.1:{up_port}" in l for l in out2), "接管系统代理，上游为模拟的 Clash")
+                up.shutdown()
+                up.server_close()              # 端口不再有人监听
+                check(wait_for(lambda: any("已临时改为直连" in l for l in out2), 25, "提醒"),
+                      "提醒「上游代理连不上，已临时改为直连」")
+                check(wait_for(lambda: any("上游代理：直连" in l for l in out2), 30, "改直连"), "监控代理已改为直连")
+                st, _, _, _ = c.post("/v1/chat/completions", {"model": "gpt-4o"})
+                check(st == 200, f"Clash 死掉后经过本工具的请求仍然成功（直连）：{st}")
+                check(ours(), "系统代理仍指向本工具（继续监控）")
+            finally:
+                finish(proc)
+            after = sysproxy.read()
+            check(not after.proxy_enabled and after.server == clash.server,
+                  f"退出后没有恢复到已失效的 Clash 端口（代理开关关闭、地址保留）：flags={after.flags} server={after.server}")
+            check(sysproxy.dead_local_proxy(after) is None, "退出后系统代理不指向任何失效的本机端口（浏览器能直接上网）")
         sysproxy.write(orig)
         restored = sysproxy.read()
         check(restored.to_dict() == orig.to_dict(), "测试结束：系统代理已写回测试前的原始设置")
@@ -118,10 +149,12 @@ def main() -> int:
     logs = []
     for f in (tmp / "logs").glob("*.jsonl"):
         logs += [json.loads(l) for l in f.read_text(encoding="utf-8").splitlines()]
-    check([r["status"] for r in logs] == ["match", "mismatch"], f"日志：{[r['status'] for r in logs]}")
+    check([r["status"] for r in logs] == ["match", "mismatch", "match"], f"日志：{[r['status'] for r in logs]}")
     check(not (tmp / "state" / "proxy_backup.json").exists(), "正常退出后删除了代理备份文件")
     print("---- 启动器输出 ----")
     print("\n".join(out))
+    print("---- 第二次启动的输出 ----")
+    print("\n".join(out2))
     print("全部通过" if not failures else f"{len(failures)} 项失败")
     srv.shutdown()
     up.shutdown()
