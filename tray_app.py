@@ -40,7 +40,9 @@ ICON_FILE = APP_DIR / "assets" / "aimon.ico"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "AIMonitor"
 COLORS = {"ok": (34, 160, 90), "alert": (217, 48, 37), "warn": (232, 137, 12), "off": (138, 138, 138)}
-WM_QUERYENDSESSION, WM_ENDSESSION = 0x0011, 0x0016
+WM_QUERYENDSESSION, WM_ENDSESSION, WM_CLOSE = 0x0011, 0x0016, 0x0010
+QUIT_EVENT = "Local\\AIMonitorQuit"
+QUIT_TIMEOUT = 25           # 退出时停止服务的最长等待（秒），超时就紧急恢复系统设置后直接退出
 
 
 # ------------------------------------------------------------------ 图标 / 自启 / 快捷方式
@@ -132,6 +134,8 @@ class TrayApp:
         self.config_path = Path(config_path)
         self.root = tk.Tk()
         self.root.withdraw()
+        # taskkill /PID（不带 /F）、安装程序发来的关闭请求：和菜单「退出」一样先恢复系统代理
+        self.root.protocol("WM_DELETE_WINDOW", lambda: self._request_quit("主窗口收到 WM_CLOSE"))
         for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
             try:
                 tkfont.nametofont(name).configure(family="Microsoft YaHei UI", size=9)
@@ -168,6 +172,7 @@ class TrayApp:
     # ---- 启动
 
     def run(self) -> None:
+        threading.Thread(target=self._watch_quit_event, name="quit-event", daemon=True).start()
         threading.Thread(target=self._icon_thread, name="tray-icon", daemon=True).start()
         self._icon_ready.wait(10)
         self._bg(self._start_service, label="正在启动…")
@@ -180,12 +185,37 @@ class TrayApp:
         # pystray 对未处理的消息返回 0，WM_QUERYENDSESSION 返回 0 会被当作「拒绝关机」，这里显式允许
         self.icon._message_handlers[WM_QUERYENDSESSION] = lambda w, l: 1
         self.icon._message_handlers[WM_ENDSESSION] = self._on_end_session
+        self.icon._message_handlers[WM_CLOSE] = self._on_close_message
 
         def setup(icon):
             icon.visible = True
             self._icon_ready.set()
 
         self.icon.run(setup=setup)
+
+    def _on_close_message(self, wparam, lparam):
+        self._request_quit("托盘窗口收到 WM_CLOSE")     # 不交给默认处理（那样会直接销毁托盘窗口、留下没恢复的系统代理）
+        return 0
+
+    def _trace(self, msg: str) -> None:
+        """退出等生命周期事件写进 logs\\debug\\tray.log，便于排查「点了退出没反应」之类的问题。"""
+        from aimon import debuglog
+        try:
+            debuglog.get("tray", self.cfg["log_dir"], bool(self.cfg.get("debug_log", True))).info(msg)
+        except Exception:  # noqa: BLE001  调试日志写不了不影响退出
+            pass
+
+    def _watch_quit_event(self) -> None:
+        """AIMonitor.exe --quit 通过命名事件请求本实例正常退出（安装 / 升级前也可以先这样关掉它）。"""
+        k = ctypes.windll.kernel32
+        k.CreateEventW.restype = ctypes.c_void_p
+        h = k.CreateEventW(None, True, False, QUIT_EVENT)
+        if not h:
+            return
+        while k.WaitForSingleObject(ctypes.c_void_p(h), 1000) != 0:     # WAIT_OBJECT_0
+            if getattr(self, "_exiting", False):
+                return
+        self._request_quit("收到 --quit 请求")
 
     def _on_end_session(self, wparam, lparam):
         if wparam:          # 真的要注销 / 关机：立即恢复系统代理和环境变量
@@ -214,6 +244,7 @@ class TrayApp:
             I("添加中转站域名…", self._add_host),
             I("设置…", self._open_settings),
             I("打开日志目录", self._open_log_dir),
+            I("导出诊断包（发给开发者排查问题）", self._export_diag),
             I(lambda i: "根证书已安装（查看说明）" if self.cert_ok else "⚠ 安装根证书（必需）", self._install_cert),
             I("开机自动启动", self._toggle_autostart, checked=lambda i: autostart_enabled()),
             pystray.Menu.SEPARATOR,
@@ -275,7 +306,8 @@ class TrayApp:
 
     def _send_notify(self, title: str, body: str) -> None:
         try:
-            if self.icon and self.icon.visible:
+            # 正在退出时托盘图标马上会被移除，气泡通知会跟着消失：改用系统通知（留在通知中心）
+            if self.icon and self.icon.visible and not getattr(self, "_exiting", False):
                 self.icon.notify(body, title)
                 return
         except Exception:  # noqa: BLE001
@@ -391,6 +423,14 @@ class TrayApp:
             self.cert_ok = ok
             self.refresh()
 
+    def _export_diag(self, icon=None, item=None) -> None:
+        def run():
+            from aimon import diag
+            out = diag.export(self.cfg, desktop_dir(), self.service.status(), list(self.service.messages))
+            subprocess.Popen(["explorer", "/select,", str(out)])
+            self._send_notify(f"{APP} 诊断包已导出", f"{out.name}\n已放在桌面，把它发给开发者即可。不包含对话内容和证书私钥。")
+        self._bg(run, label="正在导出诊断包…")
+
     def _open_log_dir(self, icon=None, item=None) -> None:
         open_path(self.cfg["log_dir"])
 
@@ -463,16 +503,40 @@ class TrayApp:
         self._ui(ask)
 
     def _quit(self, icon=None, item=None) -> None:
-        def run():
+        self._request_quit("菜单「退出」")
+
+    def _request_quit(self, source: str) -> None:
+        self._trace(f"退出请求：{source}（已在退出中={getattr(self, '_exiting', False)}）")
+        if getattr(self, "_exiting", False):     # 关闭请求可能同时发给托盘窗口和隐藏的主窗口
+            return
+        self._exiting = True
+
+        def stop():
             self.busy = "正在退出…"
             self.refresh()
+            self._trace("停止服务…")
+            self.service.stop()
+            self._trace("服务已停止")
+
+        def run():
+            # 无论停止过程卡在哪里，都要在限定时间内恢复系统代理和环境变量并退出，不能把系统代理留在已经关掉的端口上
+            worker = threading.Thread(target=stop, name="quit-stop", daemon=True)
+            worker.start()
+            worker.join(QUIT_TIMEOUT)
+            if worker.is_alive():
+                self._trace(f"停止服务超过 {QUIT_TIMEOUT} 秒，改为紧急恢复后退出")
+                try:
+                    self.service.dump_threads("退出超时")
+                    self.service.emergency_restore()
+                except Exception:  # noqa: BLE001
+                    _log_exc("quit", *sys.exc_info())
             try:
-                self.service.stop()
-            finally:
                 if self.icon:
                     self.icon.stop()
+            finally:
+                self._trace("托盘图标已移除，关闭窗口")
                 self._ui(self._destroy)
-        threading.Thread(target=run, daemon=True).start()
+        threading.Thread(target=run, name="quit", daemon=True).start()
 
     def _destroy(self) -> None:
         self._quitting = True
@@ -482,14 +546,21 @@ class TrayApp:
 # ------------------------------------------------------------------ 入口
 
 def _log_exc(where: str, etype, value, tb) -> None:
+    """托盘进程的未处理异常写进 logs\\debug\\tray.log（按大小滚动）。"""
+    from aimon import debuglog
     try:
-        d = DATA_DIR / "logs"
-        d.mkdir(parents=True, exist_ok=True)
-        with open(d / "tray_error.log", "a", encoding="utf-8") as f:
-            f.write(f"--- {datetime.now():%Y-%m-%d %H:%M:%S} [{where}]\n")
-            f.write("".join(traceback.format_exception(etype, value, tb)))
-    except OSError:
-        pass
+        log_dir = load_config(DEFAULT_CONFIG_PATH)["log_dir"]
+    except Exception:  # noqa: BLE001  配置本身坏了也要能记下异常
+        log_dir = DATA_DIR / "logs"
+    debuglog.get("tray", log_dir).error("[%s] %s", where, "".join(traceback.format_exception(etype, value, tb)))
+
+
+def desktop_dir() -> Path:
+    """当前用户的桌面（可能被 OneDrive 重定向）；取不到就用数据目录。"""
+    buf = ctypes.create_unicode_buffer(260)
+    if ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buf) == 0 and Path(buf.value).is_dir():
+        return Path(buf.value)
+    return DATA_DIR
 
 
 def _single_instance() -> bool:
@@ -497,6 +568,23 @@ def _single_instance() -> bool:
     k.CreateMutexW.restype = ctypes.c_void_p
     _single_instance.handle = k.CreateMutexW(None, False, "Local\\AIMonitorTray")
     return ctypes.get_last_error() != 183      # ERROR_ALREADY_EXISTS
+
+
+def request_quit(timeout: float = 40) -> int:
+    """通知正在运行的托盘实例正常退出，等它退出。返回 0 = 已退出或本来就没在运行，1 = 超时。"""
+    k = ctypes.windll.kernel32
+    k.OpenEventW.restype = ctypes.c_void_p
+    h = k.OpenEventW(0x0002, False, QUIT_EVENT)        # EVENT_MODIFY_STATE
+    if not h:
+        return 0
+    k.SetEvent(ctypes.c_void_p(h))
+    k.CloseHandle(ctypes.c_void_p(h))
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if not _tray_running():
+            return 0
+        time.sleep(0.3)
+    return 1
 
 
 def _tray_running() -> bool:
@@ -509,12 +597,8 @@ def _tray_running() -> bool:
 
 
 def run_mitmdump(args: list[str]) -> int:
-    """打包后的监控子进程：和 .venv\\Scripts\\mitmdump.exe 等价。"""
-    import os
-    if sys.stdout is None:          # 无控制台且没有重定向输出时，mitmproxy 写日志会出错
-        sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
-    from mitmproxy.tools.main import mitmdump
-    return mitmdump(args) or 0
+    from aimon.child import run_mitmdump as run
+    return run(args)
 
 
 def _clear_runonce() -> None:
@@ -537,6 +621,7 @@ def restore(config_path: Path) -> int:
 
 def cleanup(config_path: Path) -> int:
     """卸载程序调用：恢复系统代理和环境变量、取消开机启动、删除本工具的根证书。"""
+    request_quit()                      # 还在运行的托盘实例先正常退出（它会自己恢复系统代理）
     cfg = load_config(config_path)
     svc.restore_from_backup(Path(cfg["_config_path"]).parent / "state", (cfg["listen_host"], int(cfg["listen_port"])))
     _clear_runonce()
@@ -570,7 +655,10 @@ def main() -> int:
     ap.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
     ap.add_argument("--cleanup", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--restore", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--quit", action="store_true", help="让正在运行的 AI Monitor 正常退出（恢复系统代理后退出）")
     args = ap.parse_args()
+    if args.quit:
+        return request_quit()
     if args.cleanup:
         return cleanup(Path(args.config))
     if args.restore:

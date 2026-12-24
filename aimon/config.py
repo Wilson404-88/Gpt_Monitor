@@ -58,6 +58,8 @@ DEFAULTS: dict = {
     "max_capture_bytes": 20_000_000,
     # 把不一致 / 找不到模型的请求与回复原文写到 logs/dumps，便于适配新格式。会包含对话内容。
     "debug_dump": False,
+    # logs/debug 下的调试日志（流量摘要、内部错误、代理决策），不含请求和回复正文；每个文件最多约 6 MB
+    "debug_log": True,
 }
 
 

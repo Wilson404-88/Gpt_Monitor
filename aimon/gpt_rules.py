@@ -42,7 +42,8 @@ def classify_endpoint(method: str, host: str, path: str) -> str | None:
     if method.upper() != "POST":
         return None
     p = path.split("?", 1)[0].rstrip("/").lower()
-    if is_chatgpt_host(host) and re.search(r"/backend-api/(f/)?conversation$", p):
+    # 登录后是 backend-api，未登录（游客）是 backend-anon；中间可能多一段（如 /f/）。路径再变时由插件按请求内容兜底识别
+    if is_chatgpt_host(host) and re.search(r"/backend-[a-z0-9-]+/(?:[a-z0-9_-]+/)?conversation$", p):
         return KIND_CHATGPT_WEB
     if p.endswith("/chat/completions"):
         return KIND_CHAT

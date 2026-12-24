@@ -376,7 +376,61 @@ def main() -> int:
         st, _, _, _ = c.post("/v1/chat/completions", {"model": "gpt-4o"}, {"x-reply-model": "gpt-3.5-turbo"},
                              host="127.0.0.1", ctx=ssl.create_default_context(cafile=str(test_ca)))
         check(st == 200, "j 未列入监控的域名透传（未被解密）")
+        # 请求体带 model、但接口没被识别：记一行「未识别的接口」，便于网页改版后适配
+        st, _, _, _ = c.post("/backend-api/x9/conversation/0123456789abcdef0123", {"model": "gpt-5", "action": "next"})
+        check(st == 200, "l 未识别的接口照常转发")
         time.sleep(1.5)
+        check(any("发现未识别的接口：POST localhost/backend-api/x9/conversation/*" in l and "model=gpt-5" in l
+                  for l in out_lines), "l 日志提示了未识别的接口（ID 段已折叠）")
+        check(sum("已看到 localhost 的连接经过本工具" in l for l in out_lines) == 1, "监控域名首次经过本工具时记一行（只记一次）")
+        # 接口路径不认识、且请求不带 content-length（分块传输，HTTP/2 浏览器请求常见）：按请求内容识别
+        conn = http.client.HTTPSConnection("127.0.0.1", pp, context=c.ctx, timeout=20)
+        conn.set_tunnel("localhost", sp)
+        conn.request("POST", "/v9/brand-new-endpoint", iter([json.dumps({"model": "gpt-4o", "messages": []}).encode()]),
+                     {"content-type": "application/json", "x-reply-model": "gpt-4o"}, encode_chunked=True)   # 假服务器不读分块正文
+        r = conn.getresponse()
+        r.read()
+        conn.close()
+        check(r.status == 200, "m 新接口（分块传输）照常转发")
+        time.sleep(1.5)
+        check(any("按请求内容识别出模型调用：POST localhost/v9/brand-new-endpoint" in l for l in out_lines),
+              "m 接口路径不认识时按请求内容识别")
+        # o 目标服务器在 TLS 握手时断开（相当于代理节点连不上）：偶发一次只记 errors.log，连续 3 次才在 monitor.log 提示
+        closer = socket.socket()
+        closer.bind(("127.0.0.1", 0))
+        closer.listen()
+        threading.Thread(target=lambda: [closer.accept()[0].close() for _ in range(10)], daemon=True).start()
+        cc = Client(pp, closer.getsockname()[1], tmp / "certs" / "mitmproxy-ca-cert.pem")
+        sts = []
+        for i in range(3):
+            try:
+                sts.append(cc.post("/v1/chat/completions", {"model": "gpt-4o"})[0])
+            except (OSError, http.client.HTTPException) as e:
+                sts.append(type(e).__name__)
+            time.sleep(1)
+            if i == 0:
+                check(not any("连接 localhost 连续失败" in l for l in out_lines), "o 目标 TLS 握手偶发失败一次时不提示换节点")
+        check(any("连接 localhost 连续失败 3 次（TLS 握手" in l for l in out_lines),
+              f"o 目标 TLS 握手连续失败 3 次时给出提示（客户端收到 {sts}）")
+        errs = tmp / "logs" / "debug" / "errors.log"
+        check(errs.exists() and errs.read_text(encoding="utf-8").count("服务端 TLS 握手失败 host=localhost") >= 3,
+              "o 每次失败都记进 debug\\errors.log")
+        closer.close()
+        # n 客户端不信任本工具的根证书（相当于 Codex 用自己的证书库）：提示是哪个程序，之后它的连接直接放行。
+        #   放在最后：放行按进程生效，之后本测试进程的所有请求都会被放行
+        try:
+            Client(pp, sp, test_ca).post("/v1/chat/completions", {"model": "gpt-4o"})
+            n_ok = False
+        except ssl.SSLError:
+            n_ok = True
+        time.sleep(1)
+        check(n_ok and any("不信任本工具的根证书" in l and "python" in l.lower() and "直接放行" in l for l in out_lines),
+              "n 客户端不信任根证书时提示是哪个程序，并说明之后放行")
+        try:
+            st, body, _, _ = Client(pp, sp, test_ca).post("/v1/chat/completions", {"model": "gpt-4o"})
+        except (OSError, http.client.HTTPException) as e:
+            st, body = type(e).__name__, b""
+        check(st == 200 and b"gpt-4o" in body, f"n 同一程序重试时直接放行到目标，能正常使用（{st}）")
     finally:
         proc.send_signal(signal.CTRL_BREAK_EVENT)
         try:
@@ -402,7 +456,8 @@ def main() -> int:
         ("websocket", "gpt-5", ("gpt-5",), "match"),
         ("chat.completions", "gpt-4o", ("gpt-4o",), "match"),
         ("chat.completions", "gpt-4o", (), "incomplete"),
-    ]
+        ("chat.completions", "gpt-4o", ("gpt-4o",), "match"),          # m 按请求内容识别
+    ] + [("chat.completions", "gpt-4o", (), "error")] * 3              # o 目标握手失败（连续 3 次）
     print("日志核对：")
     check(got == expected, "日志条目与预期一致（claude 请求和透传请求不应出现）")
     if got != expected:
@@ -419,6 +474,36 @@ def main() -> int:
           f"所有流量都经过上游代理：{sorted(set(up.connects))}")
     check(any("不一致" in l and "gpt-4o-mini" in l for l in out_lines), "控制台打印了不一致提示")
     check(proc.returncode is not None, f"启动器已退出（退出码 {proc.returncode}）")
+    dbg = tmp / "logs" / "debug"
+    traffic = (dbg / "traffic.log").read_text(encoding="utf-8") if (dbg / "traffic.log").exists() else ""
+    check("识别" in traffic and "判定" in traffic and "/v9/brand-new-endpoint" in traffic,
+          f"traffic.log 记下了请求、识别和判定（{len(traffic.splitlines())} 行）")
+    check("放行不解密 python.exe" in traffic, "n traffic.log 记下了放行")
+    errs = (dbg / "errors.log").read_text(encoding="utf-8") if (dbg / "errors.log").exists() else ""
+    check(" ERROR " not in errs, f"errors.log 没有插件内部错误：{errs[-300:]!r}")
+    check(all(l.startswith("[") or not l.strip() for l in out_lines if "AI Monitor" in l and "启动" not in l),
+          "插件输出的提示行都带时间")
+    check(not any("自检" in l for l in out_lines), "有流量时不出现自检提示")
+
+    # 没有任何连接经过时的自检提示（把 2 分钟缩短为 3 秒）
+    idle_out: list[str] = []
+    idle_cfg = dict(cfg, listen_port=free_port(), log_dir=str(tmp / "logs_idle"))
+    idle_path = tmp / "config_idle.json"
+    idle_path.write_text(json.dumps(idle_cfg), encoding="utf-8")
+    idle = subprocess.Popen([PY, str(ROOT / "run_monitor.py"), "--config", str(idle_path), "--no-system-proxy", "--upstream", "none"],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                            env=dict(os.environ, PYTHONIOENCODING="utf-8", AIMON_SELF_CHECK_SECONDS="3"))
+    threading.Thread(target=lambda: [idle_out.append(l.decode("utf-8", "replace").rstrip()) for l in idle.stdout],
+                     daemon=True).start()
+    deadline = time.monotonic() + 40
+    while not any("自检" in l for l in idle_out) and time.monotonic() < deadline and idle.poll() is None:
+        time.sleep(0.3)
+    idle.send_signal(signal.CTRL_BREAK_EVENT)
+    try:
+        idle.wait(20)
+    except subprocess.TimeoutExpired:
+        idle.kill()
+    check(any("自检" in l and "SwitchyOmega" in l for l in idle_out), "没有任何连接经过时给出自检提示")
     print("---- 启动器输出 ----")
     print("\n".join(out_lines))
     print("--------------------")

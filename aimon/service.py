@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import procinfo, sysproxy, userenv
+from . import debuglog
 from .console import safe_print
 from .config import APP_DIR, DEFAULT_CONFIG_PATH, FROZEN, load_config, update_config
 
@@ -214,6 +215,11 @@ def filter_bypass(bypass: str, hosts: list[str]) -> str:
     return ";".join(keep)
 
 
+# 开着「检测命令行工具」期间启动的这些程序会一直带着指向本工具的环境变量，本工具停止后它们连不上网
+STALE_ENV_PROCS = {"ChatGPT.exe": "ChatGPT 桌面端", "codex.exe": "Codex", "Code.exe": "VS Code",
+                   "WindowsTerminal.exe": "终端", "powershell.exe": "终端", "pwsh.exe": "终端", "cmd.exe": "终端"}
+
+
 def cli_env_values(cfg: dict) -> dict[str, str]:
     pem, _, bundle = ca_files(cfg["cert_dir"])
     proxy = f"http://{cfg['listen_host']}:{cfg['listen_port']}"
@@ -297,6 +303,7 @@ class MonitorService:
         self.running = False
         self.sysproxy_active = False
         self.cli_env_active = False
+        self._cli_env_since: float | None = None    # 本次打开「检测命令行工具」的时间
         self.child: subprocess.Popen | None = None
         self.upstream: str | None = None
         self.user_proxy: sysproxy.ProxySettings | None = None
@@ -331,16 +338,24 @@ class MonitorService:
     def port(self) -> int:
         return int(self.cfg["listen_port"])
 
+    @property
+    def monitor_log(self) -> Path:
+        return Path(self.cfg["log_dir"]) / "monitor.log"
+
+    @property
+    def dbg(self):
+        """service.log：系统代理读写、上游判断、子进程启动与退出等决策过程。配置不可用时返回不写任何东西的日志器。"""
+        cfg = getattr(self, "cfg", None) or {}
+        if "log_dir" not in cfg:
+            return debuglog.null()
+        return debuglog.get("service", cfg["log_dir"], bool(cfg.get("debug_log", True)))
+
     def log(self, msg: str) -> None:
         line = f"[{datetime.now():%H:%M:%S}] [AI Monitor] {msg}"
         self.messages.append(line)
+        self.dbg.info(msg)
         if self.embedded:
-            try:
-                Path(self.cfg["log_dir"]).mkdir(parents=True, exist_ok=True)
-                with open(Path(self.cfg["log_dir"]) / "monitor.log", "a", encoding="utf-8") as f:
-                    f.write(line + "\n")
-            except OSError:
-                pass
+            debuglog.append_line(self.monitor_log, line)
         else:
             safe_print(f"[AI Monitor] {msg}")
 
@@ -381,6 +396,12 @@ class MonitorService:
         return vals
 
     def resolve_upstream(self, user: sysproxy.ProxySettings | None) -> str | None:
+        up = self._resolve_upstream(user)
+        self.dbg.info("上游判断：配置=%s 系统代理=%s → %s", self.cfg.get("upstream_proxy"),
+                      user.to_dict() if user is not None else None, up or "直连")
+        return up
+
+    def _resolve_upstream(self, user: sysproxy.ProxySettings | None) -> str | None:
         s = str(self.cfg.get("upstream_proxy") or "auto").strip()
         if s.lower() in ("none", "direct", ""):
             return None
@@ -469,13 +490,19 @@ class MonitorService:
         if self.embedded:
             env["AIMON_PARENT_NOTIFY"] = "1"
             env["AIMON_NO_COLOR"] = "1"
-            log_path = Path(self.cfg["log_dir"]) / "monitor.log"
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            if log_path.exists() and log_path.stat().st_size > 5_000_000:
-                log_path.replace(log_path.with_suffix(".log.1"))
-            self._child_log = open(log_path, "ab")
+            env["AIMON_LOG_FILE"] = str(self.monitor_log.resolve())
+            debuglog.rotate_if_large(self.monitor_log)
+            # 子进程的原始输出（mitmproxy 自己的警告、堆栈）单独写 debug\mitmdump.log，只有子进程写这个文件
+            raw = debuglog.debug_dir(self.cfg["log_dir"]) / "mitmdump.log"
+            raw.parent.mkdir(parents=True, exist_ok=True)
+            debuglog.rotate_if_large(raw, 2_000_000)
+            self._child_log = open(raw, "ab")
+            self._child_log.write(f"\r\n==== {datetime.now():%Y-%m-%d %H:%M:%S} 启动 mitmdump，上游 {upstream or '直连'} ====\r\n".encode())
+            self._child_log.flush()
             kwargs.update(stdout=self._child_log, stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW)
-        self.child = subprocess.Popen(self.build_cmd(upstream), **kwargs)
+        cmd = self.build_cmd(upstream)
+        self.dbg.info("启动子进程：%s", " ".join(cmd))
+        self.child = subprocess.Popen(cmd, **kwargs)
         if sys.platform == "win32":
             if self._job is None:
                 self._job = _kill_on_close_job()
@@ -486,7 +513,8 @@ class MonitorService:
             if self.child.poll() is not None:
                 code = self.child.returncode
                 self._close_child_log()
-                raise RuntimeError(f"mitmdump 启动失败（退出码 {code}），详见 logs\\monitor.log 或上方输出")
+                self.dbg.error("子进程启动后立即退出，退出码 %s", code)
+                raise RuntimeError(f"mitmdump 启动失败（退出码 {code}），详见 logs\\debug\\mitmdump.log 或上方输出")
             try:
                 with socket.create_connection((self.host, self.port), timeout=0.5):
                     break
@@ -582,6 +610,8 @@ class MonitorService:
     def _take_over(self) -> None:
         s = sysproxy.monitor_settings(self.host, self.port, self.user_proxy)
         s.bypass = filter_bypass(s.bypass, self.cfg["intercept_hosts"])
+        self.dbg.info("接管系统代理：写入 flags=%s server=%s（用户原设置 %s）", s.flags, s.server,
+                      self.user_proxy.to_dict() if self.user_proxy else None)
         sysproxy.write(s)
         self.sysproxy_active = True
 
@@ -601,8 +631,11 @@ class MonitorService:
             cur = sysproxy.read()
             if self.user_proxy is not None and (self._ours(cur) or self._points_to_any_port(cur)):
                 s, note = safe_restore_settings(self.user_proxy)
+                self.dbg.info("恢复系统代理：写入 %s", s.to_dict())
                 sysproxy.write(s)
                 self.log(note or "已恢复原系统代理设置")
+            else:
+                self.dbg.info("退出时系统代理已不指向本工具（%s），保持不动", cur.to_dict())
             self.proxy_backup.unlink(missing_ok=True)
         except OSError as e:
             self.log(f"恢复系统代理失败：{e}")
@@ -631,6 +664,7 @@ class MonitorService:
         if self._ours(cur):
             return
         if cur != self._last_seen:          # 没变化（例如已停止抢占）时不重复保存、不重复解析 PAC
+            self.dbg.info("系统代理被其他程序改为 %s", cur.to_dict())
             self._last_seen = cur
             old_up = self.upstream
             self.user_proxy = self._sanitize(cur)
@@ -668,11 +702,13 @@ class MonitorService:
             self.state_dir.mkdir(parents=True, exist_ok=True)
             self.env_backup.write_text(json.dumps(orig, ensure_ascii=False, indent=2), encoding="utf-8")
         userenv.set_values({k: (v, REG_SZ) for k, v in cli_env_values(self.cfg).items()})
+        if not self.cli_env_active:
+            self._cli_env_since = time.time()
         self.cli_env_active = True
         self._update_runonce()
         self.log("已写入用户环境变量（之后新开的终端里的 CLI 经过监控）")
 
-    def _disable_cli_env(self) -> None:
+    def _disable_cli_env(self, warn: bool = True) -> None:
         if self.env_backup.exists():
             try:
                 orig = json.loads(self.env_backup.read_text(encoding="utf-8"))
@@ -682,8 +718,25 @@ class MonitorService:
             except (OSError, ValueError) as e:
                 self.log(f"恢复用户环境变量失败：{e}（备份在 {self.env_backup}）")
                 return
+        since, self._cli_env_since = self._cli_env_since, None
         self.cli_env_active = False
         self._update_runonce()
+        if warn and since is not None:
+            self._warn_stale_env(since)
+
+    def _warn_stale_env(self, since: float) -> None:
+        """环境变量只在程序启动时读取：期间启动的程序仍指向本工具，本工具停止后它们会连不上网，提醒重新打开。"""
+        try:
+            found = procinfo.started_after(tuple(STALE_ENV_PROCS), since)
+        except OSError as e:
+            self.dbg.warning("查找期间启动的程序失败：%s", e)
+            return
+        names = list(dict.fromkeys(STALE_ENV_PROCS[n] for n in found))
+        if names:       # 只提醒一次，不当成错误留在菜单状态行
+            msg = (f"开着「检测命令行工具」时打开的{'、'.join(names)}仍按旧的环境变量连接本工具"
+                   f"（{self.cfg['listen_host']}:{self.cfg['listen_port']}），本工具停止后会连不上网，请把它们完全退出后重新打开")
+            self.log("提醒：" + msg)
+            self.on_warning(msg)
 
     # ---- 断电 / 蓝屏等来不及恢复时的兜底：下次登录时恢复
 
@@ -712,6 +765,8 @@ class MonitorService:
             return
         hp = sysproxy.split_hostport(target)
         ok = bool(hp) and sysproxy.tcp_reachable(hp[0], hp[1], 2.0)
+        if ok == self._upstream_down:        # 状态变化时才记
+            self.dbg.info("上游健康检查 %s：%s", target, "可连接" if ok else "连不上")
         with self.lock:
             if not self.running or target != (self._fallback_from or self.upstream):
                 return
@@ -777,9 +832,28 @@ class MonitorService:
         t = self._thread
         if t and t is not threading.current_thread():
             t.join(5)
-        with self.lock:
+            if t.is_alive():
+                self.dbg.warning("停止：后台检查线程 5 秒内没有结束")
+        # 锁可能被卡住的操作占着：最多等 10 秒，之后把各线程的调用栈记进 service.log，并照常恢复系统设置
+        got = self.lock.acquire(timeout=10)
+        try:
+            if not got:
+                self.dump_threads("停止时等锁超过 10 秒")
             self._shutdown_locked()
+        finally:
+            if got:
+                self.lock.release()
+        self.dbg.info("停止完成")
         self.on_change()
+
+    def dump_threads(self, why: str) -> None:
+        """把所有线程当前的调用栈写进 service.log（排查卡住的问题）。"""
+        import traceback
+        names = {th.ident: th.name for th in threading.enumerate()}
+        parts = [f"{why}，各线程调用栈："]
+        for ident, frame in sys._current_frames().items():
+            parts.append(f"--- {names.get(ident, ident)}\n" + "".join(traceback.format_stack(frame)))
+        self.dbg.warning("\n".join(parts))
 
     def _shutdown_locked(self) -> None:
         if self.sysproxy_active:
@@ -794,7 +868,7 @@ class MonitorService:
         if self.sysproxy_active:
             self._disable_sysproxy()
         if self.cli_env_active:
-            self._disable_cli_env()
+            self._disable_cli_env(warn=False)       # 注销 / 关机：所有程序都会退出，不用提醒
         self._stop_child()
 
     def apply(self, changes: dict) -> None:
@@ -846,7 +920,8 @@ class MonitorService:
                 if self._ticks % 7 == 0 and self.running:     # 约每 10 秒；连接检测可能要 2 秒，放在锁外
                     self.check_upstream()
             except Exception as e:  # noqa: BLE001  守护线程不能因单次异常退出
-                self._warn(f"后台检查出错：{e}")
+                self.dbg.exception("后台检查出错")
+                self._warn(f"后台检查出错：{e}（详见 logs\\debug\\service.log）")
 
     def _handle_crash(self) -> None:
         now = time.monotonic()
@@ -859,7 +934,9 @@ class MonitorService:
             self._stop_evt.set()
             self.on_change()
             return
-        self.log("mitmdump 异常退出，正在重启")
+        code = self.child.returncode if self.child is not None else None
+        self.dbg.error("子进程异常退出，退出码 %s（5 分钟内第 %d 次）", code, len(self._crash_times))
+        self.log(f"mitmdump 异常退出（退出码 {code}），正在重启；原始输出见 logs\\debug\\mitmdump.log")
         try:
             self._restart_child(self.upstream)
         except RuntimeError as e:

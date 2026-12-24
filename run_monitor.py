@@ -84,7 +84,7 @@ def cmd_env(cfg: dict) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description="AI 模型请求 / 回复一致性监控（控制台版）")
     ap.add_argument("command", nargs="?", default="run",
-                    choices=["run", "install-cert", "uninstall-cert", "restore-proxy", "env"])
+                    choices=["run", "install-cert", "uninstall-cert", "restore-proxy", "env", "diag"])
     ap.add_argument("--config", help="配置文件，默认 config.json")
     ap.add_argument("--port", type=int, help="覆盖 listen_port")
     ap.add_argument("--upstream", help="覆盖 upstream_proxy：auto / none / http://host:port")
@@ -104,6 +104,10 @@ def main() -> int:
         return cmd_restore(cfg)
     if args.command == "env":
         return cmd_env(cfg)
+    if args.command == "diag":
+        from aimon import diag
+        log(f"诊断包已导出：{diag.export(cfg, Path.cwd())}（不包含对话内容和证书私钥）")
+        return 0
     svc.ensure_ca(cfg["cert_dir"])
     if not svc.ca_installed(cfg["cert_dir"]):
         log("警告：根证书还没有安装，浏览器和 CLI 访问被监控的网站会报证书错误。安装方法（任选其一，均不需要管理员）：")

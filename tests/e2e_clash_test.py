@@ -8,6 +8,7 @@ Clash 用临时目录里的最小配置（mode: direct、随机端口）单独�
 from __future__ import annotations
 
 import json
+import http.client
 import os
 import signal
 import ssl
@@ -135,6 +136,18 @@ def main() -> int:
         check(wait_for(lambda: any("已恢复" in l for l in out), 25, "上游恢复"), "检测到上游已恢复")
         st, data, _, _ = c.post("/v1/chat/completions", {"model": "gpt-4o"}, {"x-reply-model": "gpt-4o-mini"})
         check(st == 200, f"Clash 恢复后请求正常：{st}")
+        # 不信任本工具根证书的程序（如 Codex）：第一次失败后，之后的连接经 Clash 直接放行
+        untrusting = Client(pp, sp, test_ca)
+        try:
+            untrusting.post("/v1/chat/completions", {"model": "gpt-4o"})
+            first_failed = False
+        except ssl.SSLError:
+            first_failed = True
+        try:
+            st, data, _, _ = untrusting.post("/v1/chat/completions", {"model": "gpt-4o"})
+        except (OSError, http.client.HTTPException) as e:
+            st, data = type(e).__name__, b""
+        check(first_failed and st == 200 and b"gpt-4o" in data, f"不信任根证书的程序重试时经 Clash 直接放行：{st}")
     finally:
         proc.send_signal(signal.CTRL_BREAK_EVENT)
         try:

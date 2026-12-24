@@ -1,6 +1,7 @@
 """单元测试：python -m unittest discover -s tests -p "test_*.py" """
 import argparse
 import json
+import time
 import sys
 import unittest
 from pathlib import Path
@@ -31,6 +32,8 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(c("POST", "chatgpt.com", "/backend-api/codex/responses"), gr.KIND_RESPONSES)
         self.assertEqual(c("POST", "chatgpt.com", "/backend-api/conversation"), gr.KIND_CHATGPT_WEB)
         self.assertEqual(c("POST", "chatgpt.com", "/backend-api/f/conversation"), gr.KIND_CHATGPT_WEB)
+        self.assertEqual(c("POST", "chatgpt.com", "/backend-anon/f/conversation"), gr.KIND_CHATGPT_WEB)   # 未登录
+        self.assertEqual(c("POST", "chatgpt.com", "/backend-anon/conversation"), gr.KIND_CHATGPT_WEB)
         self.assertEqual(c("POST", "api.openai.com", "/v1/completions"), gr.KIND_COMPLETIONS)
         self.assertIsNone(c("GET", "api.openai.com", "/v1/models"))
         self.assertIsNone(c("POST", "api.openai.com", "/v1/embeddings"))
@@ -287,6 +290,266 @@ class PacTest(unittest.TestCase):
         self.assertTrue(err)
         self.assertEqual(sysproxy.upstream_from_settings(P(5, "", "", self.base + "/verge.pac")),
                          ("http://127.0.0.1:7897", None))
+
+
+class LogIntegrityTest(unittest.TestCase):
+    """monitor.log 由托盘进程和 mitmdump 子进程同时写，不能互相覆盖（1.2.1 的问题：子进程把继承的句柄当 stdout，
+    C 运行库的追加标志在子进程里丢失，从启动时的位置往后写，盖掉托盘之后追加的行）。"""
+
+    WRITER = (
+        "import sys, time\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from aimon import debuglog\n"
+        "for i in range(300):\n"
+        "    debuglog.append_line(sys.argv[2], f'{sys.argv[3]}-{i:03d}-' + 'x' * 40)\n"
+        "    if i % 50 == 0: time.sleep(0.01)\n"
+    )
+
+    def test_two_processes_append_without_loss(self):
+        import subprocess
+        import tempfile
+        log = Path(tempfile.mkdtemp()) / "monitor.log"
+        procs = [subprocess.Popen([sys.executable, "-c", self.WRITER, str(ROOT), str(log), name]) for name in ("A", "B")]
+        for pr in procs:
+            self.assertEqual(pr.wait(60), 0)
+        lines = log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 600)
+        for name in ("A", "B"):
+            self.assertEqual(sorted(l for l in lines if l.startswith(name)),
+                             [f"{name}-{i:03d}-" + "x" * 40 for i in range(300)])
+
+    def test_old_inherited_handle_overwrites(self):
+        """对照：旧写法确实会丢行（证明上面的测试能发现这个问题）。"""
+        import subprocess
+        import tempfile
+        log = Path(tempfile.mkdtemp()) / "monitor.log"
+        log.write_text("start\n", encoding="utf-8")
+        with open(log, "ab") as fh:
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.5); print('CHILD-LINE-' + 'y' * 60, flush=True)"],
+                                     stdout=fh)
+            with open(log, "a", encoding="utf-8") as f2:      # 父进程照旧追加
+                f2.write("PARENT-LINE-" + "z" * 60 + "\n")
+            child.wait(30)
+        text = log.read_text(encoding="utf-8")
+        self.assertFalse("PARENT-LINE" in text and "CHILD-LINE" in text, "旧写法预期会覆盖，若此断言失败说明环境不同")
+
+
+class RobustnessTest(unittest.TestCase):
+    def test_body_kind_and_unknown_endpoint(self):
+        from aimon import addon
+        self.assertEqual(addon._body_kind("chatgpt.com", {"action": "next", "messages": [], "model": "auto"}), gr.KIND_CHATGPT_WEB)
+        self.assertEqual(addon._body_kind("relay.example.com", {"model": "gpt-4o", "messages": []}), gr.KIND_CHAT)
+        self.assertEqual(addon._body_kind("relay.example.com", {"model": "gpt-5", "input": "hi", "stream": True}),
+                         gr.KIND_RESPONSES)
+        self.assertIsNone(addon._body_kind("chatgpt.com", {"message_id": "x"}))
+        self.assertIsNone(addon._body_kind("api.openai.com", {"model": "text-moderation", "input": "x"}))
+        self.assertIsNone(addon._body_kind("api.openai.com", ["not", "dict"]))
+
+        class R:
+            def __init__(self, method, headers):
+                self.method, self.headers = method, headers
+        self.assertTrue(addon._maybe_unknown_endpoint(R("POST", {"content-type": "application/json", "content-length": "10"})))
+        self.assertTrue(addon._maybe_unknown_endpoint(R("POST", {"content-type": "application/json"})))   # HTTP/2 无长度
+        self.assertFalse(addon._maybe_unknown_endpoint(R("POST", {"content-type": "multipart/form-data"})))
+        self.assertFalse(addon._maybe_unknown_endpoint(R("POST", {"content-type": "application/json", "content-length": "9999999"})))
+        self.assertFalse(addon._maybe_unknown_endpoint(R("GET", {"content-type": "application/json"})))
+        self.assertEqual(addon._short("/backend-api/conversation/0123456789abcdef0123?token=abc"), "/backend-api/conversation/*")
+
+    def test_classify_variants(self):
+        c = gr.classify_endpoint
+        for path in ("/backend-api/conversation", "/backend-api/f/conversation", "/backend-anon/f/conversation",
+                     "/backend-alt/conversation"):
+            self.assertEqual(c("POST", "chatgpt.com", path), gr.KIND_CHATGPT_WEB, path)
+        self.assertIsNone(c("POST", "chatgpt.com", "/backend-api/conversation/gen_title/abc"))
+
+    def test_hook_errors_are_contained_and_logged(self):
+        import tempfile
+        from aimon import addon
+        d = Path(tempfile.mkdtemp())
+        cfg = d / "config.json"
+        cfg.write_text(json.dumps({"log_dir": str(d / "logs"), "notify": {"toast": False}}), encoding="utf-8")
+        m = addon.AIModelMonitor()
+        m._cfg_path = cfg
+        m._reload()
+        m._log_file = str(d / "logs" / "monitor.log")
+
+        class Boom:
+            def __getattr__(self, name):
+                raise RuntimeError("坏数据")
+        self.assertIsNone(m.request(Boom()))           # 不抛出
+        self.assertIsNone(m.responseheaders(Boom()))
+        for h in list(m.elog.handlers):
+            h.flush()
+        errs = (d / "logs" / "debug" / "errors.log").read_text(encoding="utf-8")
+        self.assertIn("插件在 request 出错", errs)
+        self.assertIn("RuntimeError: 坏数据", errs)
+        mon = (d / "logs" / "monitor.log").read_text(encoding="utf-8")
+        self.assertEqual(mon.count("插件内部出错（request"), 1)       # 同类提示限频
+        for h in list(m.elog.handlers) + list(m.tlog.handlers):
+            h.close()
+
+    def _monitor(self, **cfg):
+        import tempfile
+        from aimon import addon
+        d = Path(tempfile.mkdtemp())
+        (d / "config.json").write_text(json.dumps(dict({"log_dir": str(d / "logs"), "notify": {"toast": False}}, **cfg)),
+                                       encoding="utf-8")
+        m = addon.AIModelMonitor()
+        m._cfg_path = d / "config.json"
+        m._reload()
+        m._log_file = str(d / "logs" / "monitor.log")
+        return m, d
+
+    def test_untrusting_client_is_passed_through(self):
+        """Codex 等不信任本工具根证书的程序：握手失败一次后，之后的连接放行（能正常用），浏览器只按进程放行。"""
+        from types import SimpleNamespace as NS
+        from aimon import addon
+        self.assertEqual(addon._proc_key("codex.exe(1234)"), ("codex.exe", 1234))
+        self.assertEqual(addon._proc_key("My App (x).exe(7)"), ("my app (x).exe", 7))
+        self.assertIsNone(addon._proc_key(None))
+        self.assertIsNone(addon._proc_key("10.0.0.2:5555"))
+        m, d = self._monitor()
+
+        def hello(cid, desc):
+            m._client_desc[cid] = desc
+            data = NS(context=NS(client=NS(id=cid)), client_hello=NS(sni="chatgpt.com"), ignore_connection=False)
+            m.tls_clienthello(data)
+            return data.ignore_connection
+
+        def fail(cid, desc, err="The client does not trust the proxy's certificate for chatgpt.com (tlsv1 alert unknown ca)"):
+            m._client_desc[cid] = desc
+            m.tls_failed_client(NS(context=NS(client=NS(id=cid, sni="chatgpt.com", error=err, peername=None)),
+                                   conn=NS(error=err)))
+
+        self.assertFalse(hello("a", "codex.exe(100)"))
+        fail("b", "codex.exe(100)", err="Client closed connection before completing TLS handshake")
+        self.assertFalse(hello("c", "codex.exe(100)"), "客户端中途断开不算不信任")
+        fail("b2", "curl.exe(150)", err="The client disconnected during the handshake. If this happens consistently for "
+                                        "chatgpt.com, this may indicate that the client does not trust the proxy's certificate.")
+        fail("b3", "curl.exe(150)", err="The client may not trust the proxy's certificate for chatgpt.com (sslv3 alert bad record mac)")
+        self.assertFalse(hello("c2", "curl.exe(150)"), "mitmproxy 只是推测「可能不信任」时不放行")
+        fail("d", "codex.exe(100)")
+        self.assertTrue(hello("e", "codex.exe(100)"))
+        self.assertTrue(hello("f", "codex.exe(200)"), "同名新进程也放行")
+        self.assertFalse(hello("g", "chrome.exe(300)"))
+        fail("h", "msedge.exe(400)")
+        self.assertTrue(hello("i", "msedge.exe(400)"))
+        self.assertFalse(hello("j", "msedge.exe(401)"), "浏览器重启后（新进程）重新检测")
+        self.assertFalse(hello("k", None))
+        mon = (d / "logs" / "monitor.log").read_text(encoding="utf-8")
+        self.assertEqual(mon.count("codex.exe(100) 访问 chatgpt.com 时不信任"), 1)
+        self.assertIn("直接放行", mon)
+        # 打开「检测命令行工具」后，新启动的 codex 带着证书变量，应当重新检测；已失败的进程仍放行
+        m.cfg["cli_env"] = True
+        self.assertFalse(hello("l", "codex.exe(500)"))
+        self.assertTrue(hello("m", "codex.exe(100)"))
+        fail("n", "codex.exe(600)")
+        self.assertIn("打开「检测命令行工具」之前启动", (d / "logs" / "monitor.log").read_text(encoding="utf-8"))
+
+    def test_server_tls_failure_hint_needs_repeated_failures(self):
+        from types import SimpleNamespace
+        m, _ = self._monitor()
+        said = []
+        m.say = said.append
+
+        def tls(host, error=""):
+            server = SimpleNamespace(sni=host, address=(host, 443), error=error)
+            return SimpleNamespace(context=SimpleNamespace(server=server), conn=SimpleNamespace(error=error))
+        m.tls_failed_server(tls("chatgpt.com", "connection closed"))
+        m.tls_failed_server(tls("chatgpt.com", "connection closed"))
+        m.tls_established_server(tls("chatgpt.com"))       # 中间成功过：重新计数
+        m.tls_failed_server(tls("chatgpt.com", "connection closed"))
+        m.tls_failed_server(tls("api.openai.com", "connection closed"))
+        self.assertEqual(said, [], "偶发失败不应在 monitor.log 里提示换节点")
+        m.tls_failed_server(tls("chatgpt.com", "connection closed"))
+        m.tls_failed_server(tls("chatgpt.com", "connection closed"))
+        self.assertEqual(len(said), 1)
+        self.assertIn("连续失败 3 次", said[0])
+
+    def test_codex_hint_and_quiet_aux_paths(self):
+        from types import SimpleNamespace as NS
+        m, d = self._monitor()
+
+        def connect(desc, host="chatgpt.com"):
+            flow = NS(request=NS(pretty_host=host, port=443), client_conn=NS(id=desc, peername=None))
+            m._client_desc[desc] = desc
+            m.http_connect(flow)
+        connect("codex.exe(1)")
+        connect("codex.exe(2)")
+        connect("chrome.exe(3)")
+        mon = (d / "logs" / "monitor.log").read_text(encoding="utf-8")
+        self.assertEqual(mon.count("看到 Codex（codex.exe）"), 1)
+        self.assertIn("检测命令行工具", mon)
+        m2, d2 = self._monitor(cli_env=True)
+        m2._client_desc["codex.exe(1)"] = "codex.exe(1)"
+        m2.http_connect(NS(request=NS(pretty_host="chatgpt.com", port=443), client_conn=NS(id="codex.exe(1)", peername=None)))
+        self.assertNotIn("看到 Codex", (d2 / "logs" / "monitor.log").read_text(encoding="utf-8"))
+
+        req = NS(method="POST", pretty_host="chatgpt.com", path="/backend-api/f/conversation/prepare")
+        m._note_unknown(req, {"model": "gpt-6"})
+        req = NS(method="POST", pretty_host="relay.example.com", path="/v9/x")
+        m._note_unknown(req, {"model": "gpt-6"})
+        mon = (d / "logs" / "monitor.log").read_text(encoding="utf-8")
+        self.assertNotIn("conversation/prepare", mon)
+        self.assertIn("发现未识别的接口：POST relay.example.com/v9/x", mon)
+
+    def test_started_after_finds_new_process(self):
+        import subprocess
+        from aimon import procinfo
+        t0 = time.time()
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+        try:
+            time.sleep(0.3)
+            exe = Path(sys.executable).name
+            self.assertEqual(procinfo.started_after((exe, "nonexistent.exe"), t0), [exe])
+            self.assertEqual(procinfo.started_after(("explorer.exe",), t0), [])
+        finally:
+            p.kill()
+            p.wait()
+
+    def test_stale_env_reminder_on_disable(self):
+        import tempfile
+        d = Path(tempfile.mkdtemp())
+        sup = svc.MonitorService(d / "config.json")
+        sup.cfg = dict(DEFAULTS, log_dir=str(d / "logs"), cert_dir=str(d / "certs"))
+        got = []
+        sup.on_warning = got.append
+        sup.cli_env_active, sup._cli_env_since = True, time.time() - 5
+        with mock.patch.object(svc.procinfo, "started_after", return_value=["ChatGPT.exe", "powershell.exe", "cmd.exe"]), \
+                mock.patch.object(svc, "_set_runonce"):
+            sup._disable_cli_env()
+        self.assertEqual(len(got), 1)
+        self.assertIn("ChatGPT 桌面端、终端仍按旧的环境变量", got[0])
+        got.clear()
+        sup.cli_env_active, sup._cli_env_since = True, time.time()
+        with mock.patch.object(svc.procinfo, "started_after", return_value=["ChatGPT.exe"]), \
+                mock.patch.object(svc, "_set_runonce"):
+            sup._disable_cli_env(warn=False)
+        self.assertEqual(got, [])
+
+    def test_diag_redacts_secrets(self):
+        import tempfile
+        import zipfile
+        from aimon import diag
+        self.assertEqual(diag.redact("http://user:pw@127.0.0.1:7890 and https://tok@x.example.com/a"),
+                         "http://***@127.0.0.1:7890 and https://***@x.example.com/a")
+        d = Path(tempfile.mkdtemp())
+        (d / "logs" / "debug").mkdir(parents=True)
+        (d / "logs" / "debug" / "service.log").write_text("上游 http://u:p@127.0.0.1:1\n", encoding="utf-8")
+        (d / "certs").mkdir()
+        (d / "certs" / "mitmproxy-ca.pem").write_text("PRIVATE", encoding="utf-8")
+        cfg = dict(DEFAULTS, log_dir=str(d / "logs"), cert_dir=str(d / "certs"), upstream_auth="me:secret",
+                   upstream_proxy="http://me:secret@127.0.0.1:7890", _config_path=str(d / "config.json"))
+        with mock.patch.object(sysproxy, "read", return_value=sysproxy.ProxySettings(1, "", "", "")):
+            out = diag.export(cfg, d / "out")
+        with zipfile.ZipFile(out) as z:
+            names = z.namelist()
+            blob = "".join(z.read(n).decode("utf-8") for n in names)
+        self.assertIn("info.txt", names)
+        self.assertIn("logs/debug/service.log", names)
+        self.assertFalse(any("certs" in n for n in names))
+        self.assertNotIn("secret", blob)
+        self.assertNotIn("u:p@", blob)
 
 
 class ConsoleEncodingTest(unittest.TestCase):

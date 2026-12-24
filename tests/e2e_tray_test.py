@@ -94,6 +94,8 @@ def main() -> int:
     for p in patches:
         p.start()
 
+    tray_log = ROOT / "logs" / "debug" / "tray.log"
+    tray_log_size = tray_log.stat().st_size if tray_log.exists() else 0
     tray_app.ensure_icon_file()
     app = tray_app.TrayApp(cfg_path)
     app.service.extra_args = ["--set", f"ssl_verify_upstream_trusted_ca={test_ca}"]
@@ -229,8 +231,12 @@ def main() -> int:
             traceback.print_exc()
             failures.append(f"驱动线程异常：{e}")
         finally:
-            print("退出：")
-            app._quit()
+            # 用 taskkill /PID（不带 /F）同样的方式退出：给托盘窗口发 WM_CLOSE，应当照常恢复系统代理
+            hwnd = getattr(app.icon, "_hwnd", None)
+            print(f"退出：给托盘窗口 {hwnd} 发 WM_CLOSE")
+            if not hwnd or not ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0):
+                failures.append("没能给托盘窗口发 WM_CLOSE")
+                app._quit()
 
     threading.Thread(target=driver, daemon=True).start()
     app.run()           # 主线程跑 tk，直到 _quit
@@ -238,8 +244,19 @@ def main() -> int:
     check(not ours() and reg["s"].server == "127.0.0.1:7890" and reg["s"].flags == 1, "退出后系统代理恢复原样")
     check(runonce["cmd"] is None, "正常退出后删除了登录时恢复项")
     check(app.service.child is None, "mitmdump 已结束")
-    err = ROOT / "logs" / "tray_error.log"
-    check(not err.exists() or err.stat().st_size == 0, f"没有未处理异常（{err}）")
+    now = tray_log.stat().st_size if tray_log.exists() else 0
+    check(now == tray_log_size, f"没有未处理异常（{tray_log}）")
+    # monitor.log：托盘写的行和子进程（插件）写的行都在，且没有被互相覆盖的残行
+    mon = (tmp / "logs" / "monitor.log").read_text(encoding="utf-8").splitlines()
+    check(any("系统代理已指向本工具" in l for l in mon) and any("已看到 localhost 的连接经过本工具" in l for l in mon)
+          and any("不一致" in l for l in mon), f"monitor.log 同时有托盘和插件写的行（{len(mon)} 行）")
+    bad = [l for l in mon if l.strip() and not l.startswith("[")]
+    check(not bad, f"monitor.log 每行都完整、以时间开头：{bad[:3]}")
+    raw = tmp / "logs" / "debug" / "mitmdump.log"
+    check(raw.exists() and "启动 mitmdump" in raw.read_text(encoding="utf-8", errors="replace"),
+          "子进程原始输出写进了 debug\\mitmdump.log")
+    check((tmp / "logs" / "debug" / "service.log").exists() and (tmp / "logs" / "debug" / "traffic.log").exists(),
+          "service.log 和 traffic.log 已生成")
     for p in patches:
         p.stop()
     srv.shutdown()

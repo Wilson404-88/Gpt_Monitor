@@ -31,5 +31,6 @@
   "log_dir": "logs",
   "cert_dir": "certs",
   "debug_dump": false,
+  "debug_log": true,
   "gpt_model_pattern": "^(ft:)?(openai/)?(gpt|chatgpt|o\\d|codex|text-davinci|davinci|babbage|computer-use)"
 }

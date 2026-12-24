@@ -109,3 +109,57 @@ def describe_client(peer: tuple | None, listen_port: int) -> str | None:
     if pid is None:
         return None
     return f"{process_name(pid) or '?'}({pid})"
+
+
+# ------------------------------------------------------------------ 找出某个时间之后启动的进程
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
+
+
+def _start_time(pid: int) -> float | None:
+    """进程创建时间（Unix 秒）；没有权限或进程已退出时返回 None。"""
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return None
+    try:
+        t = [wintypes.FILETIME() for _ in range(4)]
+        if not k32.GetProcessTimes(h, *(ctypes.byref(x) for x in t)):
+            return None
+        ticks = (t[0].dwHighDateTime << 32) | t[0].dwLowDateTime
+        return ticks / 1e7 - 11644473600       # 1601-01-01 起的 100ns 计数 -> Unix 时间
+    finally:
+        k32.CloseHandle(h)
+
+
+def started_after(names: tuple[str, ...], since: float) -> list[str]:
+    """名字在 names 里（不区分大小写）、且在 since（Unix 秒）之后启动的进程名，去重并保持 names 的顺序。"""
+    if sys.platform != "win32":
+        return []
+    k32 = ctypes.windll.kernel32
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)          # TH32CS_SNAPPROCESS
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return []
+    want = {n.lower(): n for n in names}
+    found: set[str] = set()
+    try:
+        e = _PROCESSENTRY32W()
+        e.dwSize = ctypes.sizeof(e)
+        ok = k32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            name = e.szExeFile.lower()
+            if name in want and name not in found:
+                st = _start_time(e.th32ProcessID)
+                if st is not None and st >= since:
+                    found.add(name)
+            ok = k32.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k32.CloseHandle(snap)
+    return [want[n.lower()] for n in names if n.lower() in found]
