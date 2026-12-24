@@ -433,6 +433,23 @@ class AIModelMonitor:
             self._report(p["info"], p["verdict"], p["models"])
         self._chatgpt_pending.clear()
 
+    # ------------------------------------------------------------ 检查范围
+
+    def _classify(self, req) -> str | None:
+        kind = gr.classify_endpoint(req.method, req.pretty_host, req.path)
+        return None if kind == gr.KIND_MESSAGES and not self.cfg.get("check_claude") else kind
+
+    def _checked_model(self, model: str | None) -> bool:
+        return gr.is_gpt_model(model, self.cfg["gpt_model_pattern"]) or (
+            bool(self.cfg.get("check_claude")) and gr.is_claude_model(model))
+
+    def _verdict(self, info: dict, models: list[str]) -> gr.Verdict:
+        v = gr.compare_models(info["request_model"], models, self.rules)
+        tap = info.get("_tap")
+        if v.status == "mismatch" and tap is not None and tap.scanner.fallback:
+            v.reason += f"；回复里声明了服务端回退：原模型拒答后改由 {tap.scanner.fallback} 回答"
+        return v
+
     # ------------------------------------------------------------ HTTP
 
     @_guard
@@ -443,7 +460,8 @@ class AIModelMonitor:
                         req.headers.get("content-length", "-"), self._client(flow))
         if req.headers.get("upgrade", "").lower() == "websocket":
             return
-        if gr.classify_endpoint(req.method, req.pretty_host, req.path) is None and not _maybe_unknown_endpoint(req):
+        self._maybe_reload()
+        if self._classify(req) is None and not _maybe_unknown_endpoint(req):
             req.stream = True        # 与模型无关的请求（上传文件等）直接流式转发，不在内存里攒整段正文
 
     @_guard
@@ -453,10 +471,10 @@ class AIModelMonitor:
             flow.metadata["aimon_ws"] = {"base": self._base_info(flow, "websocket", None), "pending": None}
             self.tlog.debug("WebSocket 打开 %s %s%s", flow.id[:8], req.pretty_host, _short(req.path))
             return
-        kind = gr.classify_endpoint(req.method, req.pretty_host, req.path)
+        self._maybe_reload()             # 要在分类之前：接口算不算模型调用取决于设置
+        kind = self._classify(req)
         if kind is None and not _maybe_unknown_endpoint(req):
             return
-        self._maybe_reload()
         body, err = _json_body(req)
         by_body = False
         if kind is None:
@@ -474,9 +492,9 @@ class AIModelMonitor:
             if kind != gr.KIND_CHATGPT_WEB:
                 return
         model = gr.extract_request_model(body)
-        if kind != gr.KIND_CHATGPT_WEB and not gr.is_gpt_model(model, self.cfg["gpt_model_pattern"]):
-            self.tlog.debug("跳过 %s：模型 %s 不是 GPT 系列", flow.id[:8], model)
-            return  # 目前只检查 GPT 系列
+        if kind != gr.KIND_CHATGPT_WEB and not self._checked_model(model):
+            self.tlog.debug("跳过 %s：模型 %s 不在检查范围", flow.id[:8], model)
+            return
         self.tlog.info("识别 %s %s 请求模型=%s%s", flow.id[:8], kind, model, "（按内容识别）" if by_body else "")
         info = self._base_info(flow, kind, model)
         info["stream_requested"] = bool(isinstance(body, dict) and body.get("stream"))
@@ -529,7 +547,7 @@ class AIModelMonitor:
         if flow.response.status_code >= 400:
             self._report(info, gr.Verdict("error", f"HTTP {flow.response.status_code}"), models)
             return
-        verdict = gr.compare_models(info["request_model"], models, self.rules)
+        verdict = self._verdict(info, models)
         if verdict.status == "no_response_model" and info["kind"] == gr.KIND_CHATGPT_WEB:
             self._defer_chatgpt(info, verdict)
             return
@@ -557,7 +575,7 @@ class AIModelMonitor:
         if resp is not None and resp.status_code >= 400:
             verdict = gr.Verdict("error", f"HTTP {resp.status_code}，随后连接被{who}关闭（{msg}）")
         elif models:
-            verdict = gr.compare_models(info["request_model"], models, self.rules)
+            verdict = self._verdict(info, models)
             note = f"连接被{who}提前关闭（{msg}），按已收到的回复判定"
             verdict.reason = f"{verdict.reason}；{note}" if verdict.reason else note
         elif by_client:
@@ -591,7 +609,7 @@ class AIModelMonitor:
             if model is None:
                 return
             self._ws_finish(st)
-            if gr.is_gpt_model(model, self.cfg["gpt_model_pattern"]) or gr.is_chatgpt_host(flow.request.pretty_host):
+            if self._checked_model(model) or gr.is_chatgpt_host(flow.request.pretty_host):
                 info = dict(st["base"], request_model=model, kind="websocket", started=time.time())
                 st["pending"] = {"info": info, "models": {}}
             return

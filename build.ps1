@@ -15,7 +15,8 @@ if ($LASTEXITCODE) { throw "PyInstaller 失败（$LASTEXITCODE）" }
 
 $zip = Join-Path $root "dist\AIMonitor-$ver-portable.zip"
 Remove-Item $zip -ErrorAction SilentlyContinue
-tar.exe -a -c -f $zip -C (Join-Path $root 'dist') AIMonitor
+# 写全路径：从 Git Bash 里启动时 PATH 里的 tar 是 GNU tar，不支持 zip
+& (Join-Path $env:SystemRoot 'System32\tar.exe') -a -c -f $zip -C (Join-Path $root 'dist') AIMonitor
 if ($LASTEXITCODE) { throw "打包 zip 失败（$LASTEXITCODE）" }
 Write-Host "已生成 $zip"
 

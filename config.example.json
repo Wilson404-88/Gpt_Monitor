@@ -14,6 +14,7 @@
     "*.openai.azure.com"
   ],
   "_intercept_hosts": "用第三方中转站时把它的域名加进上面的列表，例如 \"api.example.com\" 或 \"relay.example.com:3000\"",
+  "check_claude": false,
   "rules": {
     "allow_snapshot_suffix": true,
     "unverifiable_request_models": [
@@ -28,8 +29,10 @@
     "on_missing_response_model": false,
     "dedupe_seconds": 60
   },
+  "theme": "system",
   "log_dir": "logs",
   "cert_dir": "certs",
+  "log_retention_days": 0,
   "debug_dump": false,
   "debug_log": true,
   "gpt_model_pattern": "^(ft:)?(openai/)?(gpt|chatgpt|o\\d|codex|text-davinci|davinci|babbage|computer-use)"

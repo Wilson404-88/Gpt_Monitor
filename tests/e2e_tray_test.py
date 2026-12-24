@@ -7,6 +7,7 @@ from __future__ import annotations
 import ctypes
 import json
 import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -21,6 +22,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import tray_app  # noqa: E402
 from aimon import sysproxy, userenv  # noqa: E402
+from demo_ui import print_window  # noqa: E402
 from e2e_test import Client, FakeOpenAI, free_port, make_server_cert  # noqa: E402
 
 failures: list[str] = []
@@ -81,6 +83,10 @@ def main() -> int:
             else:
                 env[k] = tuple(v)
 
+    def fake_notify(self, title, body, opens_records=False):
+        self._toast_opens_records = opens_records
+        notes.append((title, body))
+
     patches = [
         mock.patch.object(sysproxy, "read", side_effect=lambda: sysproxy.ProxySettings(**reg["s"].to_dict())),
         mock.patch.object(sysproxy, "write", side_effect=lambda s: reg.__setitem__("s", sysproxy.ProxySettings(**s.to_dict()))),
@@ -88,7 +94,10 @@ def main() -> int:
         mock.patch.object(userenv, "set_values", side_effect=fake_set_env),
         mock.patch.object(tray_app, "autostart_enabled", side_effect=lambda: autostart["on"]),
         mock.patch.object(tray_app, "set_autostart", side_effect=lambda on: autostart.__setitem__("on", on)),
-        mock.patch.object(tray_app.TrayApp, "_send_notify", lambda self, t, b: notes.append((t, b))),
+        mock.patch.object(tray_app.TrayApp, "_send_notify", fake_notify),
+        # 用本测试自己的事件名：不影响正在运行的正式实例，也不会被它抢走事件
+        mock.patch.object(tray_app, "QUIT_EVENT", f"Local\\AIMonitorTestQuit{pp}"),
+        mock.patch.object(tray_app, "SHOW_EVENT", f"Local\\AIMonitorTestShow{pp}"),
         mock.patch.object(tray_app.svc, "_set_runonce", side_effect=lambda cmd: runonce.__setitem__("cmd", cmd)),
     ]
     for p in patches:
@@ -118,16 +127,8 @@ def main() -> int:
         return box.get("v")
 
     def grab(win, name):
-        from PIL import ImageGrab
-
-        def bbox():
-            win.update_idletasks()
-            win.update()
-            return (win.winfo_rootx(), win.winfo_rooty(), win.winfo_rootx() + win.winfo_width(),
-                    win.winfo_rooty() + win.winfo_height())
-        b = on_ui(bbox)
-        time.sleep(0.6)
-        ImageGrab.grab(bbox=b, all_screens=True).save(shots / name)
+        time.sleep(0.3)
+        on_ui(lambda: print_window(win, shots / name))
         print(f"  截图 {shots / name}")
 
     def driver():
@@ -192,39 +193,131 @@ def main() -> int:
             app._toggle_autostart(None, None)
             check(autostart["on"], "开机自动启动开关")
 
-            print("窗口：")
-            app._open_records()
-            check(wait_for(lambda: app.records_win is not None and app.records_win.winfo_exists(), 10), "打开记录窗口")
+            print("主窗口：")
+            user32 = ctypes.windll.user32
+            hwnd = app.icon._hwnd
+            page = lambda name: app.main_win.pages[name]  # noqa: E731
+            opened = lambda name: app._window_open() and app.main_win.current == name  # noqa: E731
+            user32.PostMessageW(hwnd, tray_app.WM_TRAY_NOTIFY, 0, tray_app.NIN_BALLOONUSERCLICK)       # 与 Windows 发来的消息相同
+            check(wait_for(lambda: opened("records"), 10), "点「不一致」通知打开记录页")
+            wait_for(lambda: app.unseen == 0, 5)
             check(app.unseen == 0 and app._state() in ("ok", "warn"), f"打开记录后清除提醒（{app._state()}）")
-            n_rows = on_ui(lambda: len(app.records_win.tree.get_children()))
-            check(n_rows == 3, f"记录窗口显示 3 条（{n_rows}）")
-            grab(app.records_win, "records.png")
-            app._open_settings()
-            check(wait_for(lambda: app.settings_win is not None and app.settings_win.winfo_exists(), 10), "打开设置窗口")
-            grab(app.settings_win, "settings_general.png")
-            nb = on_ui(lambda: app.settings_win.winfo_children()[0])
-            for i, name in ((1, "settings_hosts.png"), (2, "settings_rules.png"), (3, "settings_notify.png")):
-                on_ui(lambda i=i: nb.select(i))
-                grab(app.settings_win, name)
+            tree = lambda: on_ui(lambda: len(page("records").tree.get_children()))  # noqa: E731
+            check(tree() == 2, f"只列出不一致的 2 条（{tree()}）")
+            on_ui(lambda: (page("records").c_status.set("全部"), page("records").refill()))
+            check(tree() == 3, f"去掉筛选后显示 3 条（{tree()}）")
+            sel = on_ui(lambda: (page("records").tree.selection_set(page("records").tree.get_children()[1]),
+                                 page("records").tree.selection()[0])[1])
+            c.post("/v1/chat/completions", {"model": "gpt-4.1"})
+            check(wait_for(lambda: tree() == 4, 6), "新记录自动出现在表格里")
+            check(on_ui(lambda: page("records").tree.selection()) == (sel,), "新记录插入后选中的行不变")
+            check(on_ui(lambda: page("records").tree.index(sel)) == 2, "新记录排在最前面")
+            check("gpt-4o-mini" in on_ui(lambda: page("records").detail.get("1.0", "end")), "详情显示选中记录的内容")
+            grab(app.main_win, "records.png")
+            on_ui(lambda: page("records").v_text.set("gpt-4o mini"))
+            check(wait_for(lambda: tree() == 1, 3), "搜索「gpt-4o mini」剩 1 条")
+            on_ui(lambda: page("records").export_to(str(tmp / "out.csv")))
+            check((tmp / "out.csv").read_text(encoding="utf-8-sig").count("\n") == 2, "导出 CSV：表头 + 1 条")
+            on_ui(lambda: page("records").v_text.set(""))
+            wait_for(lambda: tree() == 4, 3)
+            on_ui(lambda: page("records").sort_by("request_model"))
+            order = on_ui(lambda: [page("records").tree.set(i, "request_model") for i in page("records").tree.get_children()])
+            check(order == sorted(order), f"点表头排序：{order}")
+
+            on_ui(lambda: app.main_win.goto("overview"))
+            check(wait_for(lambda: on_ui(lambda: page("overview").tiles["total"].cget("text")) == "4", 6), "概览显示检查 4 次")
+            tiles = on_ui(lambda: {k: v.cget("text") for k, v in page("overview").tiles.items()})
+            check((tiles["mismatch"], tiles["rate"], tiles["other"]) == ("2", "50.0%", "0"), f"概览统计：{tiles}")
+            check(len(on_ui(lambda: page("overview").pairs.get_children())) == 2, "列出 2 组不一致的对应关系")
+            check("根证书" in str(on_ui(lambda: page("overview")._banner)), "未装证书时概览有醒目提示")
+            grab(app.main_win, "overview.png")
+            on_ui(lambda: page("overview").switches[1].invoke())
+            check(wait_for(lambda: idle() and "HTTPS_PROXY" in env, 15), "概览页的开关写入环境变量")
+            on_ui(lambda: page("overview").switches[1].invoke())
+            check(wait_for(lambda: idle() and "HTTPS_PROXY" not in env, 15), "再点一次恢复")
+            on_ui(lambda: page("overview").pause_btn.invoke())
+            check(wait_for(lambda: idle() and not app.service.running and not ours(), 20), "暂停监控：代理停止、系统代理恢复")
+            wait_for(lambda: "已停止" in on_ui(lambda: page("overview").state.cget("text")), 5)
+            check("已停止" in on_ui(lambda: page("overview").state.cget("text")), "概览显示已停止")
+            on_ui(lambda: page("overview").pause_btn.invoke())
+            check(wait_for(lambda: idle() and app.service.running and ours(), 45), "重新开始监控")
+
+            on_ui(lambda: app.main_win.goto("health"))
+            check(wait_for(lambda: not on_ui(lambda: page("health").running), 40, "自检完成"), "连接自检跑完")
+            got = {k.title: k.level for k in on_ui(lambda: page("health").checks)}
+            check((got.get("监控服务"), got.get("根证书"), got.get("系统代理"), got.get("日志目录")) == ("ok", "fail", "ok", "ok"),
+                  f"自检结论：{got}")
+            grab(app.main_win, "health.png")
+
+            app._add_host()
+            check(wait_for(lambda: opened("settings") and on_ui(lambda: page("settings").tab.get()) == 1, 10), "「添加中转站」打开监控域名设置")
+            for i, name in enumerate(("general", "hosts", "rules", "notify", "about")):
+                on_ui(lambda i=i: (page("settings").tab.set(i), page("settings").show_tab()))
+                grab(app.main_win, f"settings_{name}.png")
             old_pid = app.service.child.pid
 
             def edit_and_save():
-                w = app.settings_win
-                w.v_newhost.set("https://Relay.Example.com/v1/")
-                w._host_add()
+                w = page("settings")
+                w.s["newhost"].set("https://Relay.Example.com/v1/")
+                w.host_add()
                 w.t_alias.insert("1.0", "gpt-5 = gpt-4.1\n")
-                w._save()
-            on_ui(edit_and_save)
+                w.c_theme.set("深色")
+                assert w.dirty()
+                return w.save()
+            check(on_ui(edit_and_save), "设置通过校验并保存")
             check(wait_for(lambda: idle() and app.service.child and app.service.child.pid != old_pid, 30, "保存后重启"),
                   "保存设置后监控代理已按新域名重启")
             raw = json.loads(cfg_path.read_text(encoding="utf-8"))
             check(raw["intercept_hosts"] == ["localhost", "relay.example.com"], f"域名已保存：{raw['intercept_hosts']}")
-            check(raw["rules"]["aliases"] == {"gpt-5": ["gpt-4.1"]} and raw["_说明"] == "测试", "规则已保存，注释键保留")
+            check(raw["rules"] == {"aliases": {"gpt-5": ["gpt-4.1"]}} and raw["_说明"] == "测试", "只写入改过的项，注释键保留")
+            check(wait_for(lambda: app.theme.p.dark, 5), "主题切换为深色")
+            check(not on_ui(lambda: page("settings").dirty()), "保存后没有未保存的改动")
+            grab(app.main_win, "settings_dark.png")
             check(ours(), "重启后系统代理仍指向本工具")
+
+            def bad_input(key, value):
+                w = page("settings")
+                old = w.s[key].get()
+                w.s[key].set(value)
+                with mock.patch("aimon.ui.settings.messagebox.showwarning") as warn:
+                    ok = w.save()
+                w.s[key].set(old)
+                return ok is False and warn.call_count == 1
+            check(on_ui(lambda: bad_input("port", "99999") and bad_input("pat", "(") and bad_input("keep_days", "x")), "填错时提示并且不保存")
+            check(json.loads(cfg_path.read_text(encoding="utf-8")) == raw, "配置文件没有被错误输入改动")
+
             c.post("/v1/chat/completions", {"model": "gpt-5"}, {"x-reply-model": "gpt-4.1"})
-            time.sleep(2)
-            last = [json.loads(l) for f in (tmp / "logs").glob("2*.jsonl") for l in f.read_text(encoding="utf-8").splitlines()][-1]
-            check(last["status"] == "match", f"新规则 gpt-5=gpt-4.1 即时生效（{last['status']}）")
+            last = lambda: [json.loads(l) for f in (tmp / "logs").glob("2*.jsonl")  # noqa: E731
+                            for l in f.read_text(encoding="utf-8").splitlines()][-1]
+            check(wait_for(lambda: last()["request_model"] == "gpt-5" and last()["status"] == "match", 6), "新规则 gpt-5=gpt-4.1 即时生效")
+
+            def allow():
+                app.main_win.goto("records", status="mismatch", text="gpt-4o-mini", days=1)
+                w = page("records")
+                w.tree.selection_set(w.tree.get_children()[0])
+                with mock.patch("aimon.ui.records.messagebox.askyesno", return_value=True):
+                    w.allow_pair()
+            on_ui(allow)
+            wait_for(lambda: idle() and "gpt-4o" in json.loads(cfg_path.read_text(encoding="utf-8"))["rules"]["aliases"], 10)
+            check(json.loads(cfg_path.read_text(encoding="utf-8"))["rules"]["aliases"] == {"gpt-5": ["gpt-4.1"], "gpt-4o": ["gpt-4o-mini"]},
+                  "「以后视为一致」加进规则，原有规则保留")
+            time.sleep(1.5)
+            c.post("/v1/chat/completions", {"model": "gpt-4o"}, {"x-reply-model": "gpt-4o-mini"})
+            check(wait_for(lambda: last()["request_model"] == "gpt-4o" and last()["status"] == "match", 6), "之后同样的回复判为一致")
+
+            on_ui(lambda: app.main_win.close())
+            check(not app._window_open(), "关闭主窗口后托盘继续运行")
+            # 另一个进程再次启动程序：不再弹提示框，而是让已在运行的实例显示主窗口
+            r = subprocess.run([sys.executable, "-c",
+                                f"import sys; sys.path.insert(0, {str(ROOT)!r}); import tray_app as t; t.SHOW_EVENT = {tray_app.SHOW_EVENT!r}; "
+                                "sys.exit(0 if t.show_running_instance() else 1)"], timeout=30)
+            check(r.returncode == 0 and wait_for(lambda: opened("overview"), 5), "再次启动程序时显示已在运行的主窗口")
+            r = subprocess.run([sys.executable, "-c",
+                                f"import sys; sys.path.insert(0, {str(ROOT)!r}); import tray_app as t; t.SHOW_EVENT = 'Local\\\\AIMonitorNone{pp}'; "
+                                "sys.exit(0 if t.show_running_instance() else 1)"], timeout=30)
+            check(r.returncode == 1, "没有实例在运行时返回 False")
+            wait_for(lambda: on_ui(lambda: page("overview").tiles["total"].cget("text")) != "–", 5)
+            grab(app.main_win, "overview_dark.png")
             app.icon.icon.save(shots / "icon_now.png")
         except Exception as e:  # noqa: BLE001
             import traceback

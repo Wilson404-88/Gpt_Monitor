@@ -1,4 +1,4 @@
-"""GPT（OpenAI 官方及 OpenAI 兼容接口）的请求识别、模型字段提取和一致性判定。
+"""GPT（OpenAI 官方及 OpenAI 兼容接口）和 Claude（Anthropic Messages 接口，可选）的请求识别、模型字段提取和一致性判定。
 
 只包含纯函数，不依赖 mitmproxy，便于单独测试。
 """
@@ -14,8 +14,10 @@ KIND_CHAT = "chat.completions"
 KIND_RESPONSES = "responses"
 KIND_COMPLETIONS = "completions"
 KIND_CHATGPT_WEB = "chatgpt.conversation"
+KIND_MESSAGES = "anthropic.messages"
 
 CHATGPT_HOSTS = ("chatgpt.com", "chat.openai.com")
+CLAUDE_MODEL_PATTERN = r"^(anthropic/)?claude"
 
 # Responses API 的流式 / WebSocket 事件里，表示一次回复结束的事件类型
 TERMINAL_EVENT_TYPES = {
@@ -26,8 +28,8 @@ TERMINAL_EVENT_TYPES = {
     "error",
 }
 
-# 日期快照后缀：-2024-08-06 或 -0613
-_SNAPSHOT_RE = re.compile(r"^-(\d{4}-\d{2}-\d{2}|\d{4})$")
+# 日期快照后缀：-2024-08-06、-0613，或 Claude 的 -20251001
+_SNAPSHOT_RE = re.compile(r"^-(\d{4}-\d{2}-\d{2}|\d{8}|\d{4})$")
 # ChatGPT 网页 / 桌面端回复里标注实际模型的字段（default_model_slug 是账户默认值，不算）
 _SLUG_KEYS = ("model_slug", "resolved_model_slug")
 
@@ -51,18 +53,25 @@ def classify_endpoint(method: str, host: str, path: str) -> str | None:
         return KIND_RESPONSES
     if p.endswith("/completions"):
         return KIND_COMPLETIONS
+    if p.endswith("/v1/messages"):        # Claude；/v1/messages/count_tokens、/batches 不生成回复，不算
+        return KIND_MESSAGES
     return None
 
 
 def normalize_model(name: str) -> str:
     n = name.strip().lower()
-    if n.startswith("openai/"):           # OpenRouter 等聚合站的写法
-        n = n[len("openai/"):]
+    for prefix in ("openai/", "anthropic/"):      # OpenRouter 等聚合站的写法
+        if n.startswith(prefix):
+            return n[len(prefix):]
     return n
 
 
 def is_gpt_model(name: str | None, pattern: str) -> bool:
     return bool(name) and re.search(pattern, name.strip(), re.IGNORECASE) is not None
+
+
+def is_claude_model(name: str | None) -> bool:
+    return is_gpt_model(name, CLAUDE_MODEL_PATTERN)
 
 
 # ---------------------------------------------------------------- 请求解析
@@ -146,6 +155,19 @@ def _walk_slugs(obj: Any, out: list[str], depth: int = 0) -> None:
                 _walk_slugs(val, out, depth + 1)
 
 
+def fallback_model(obj: Any) -> str | None:
+    """Claude 接口的服务端回退：请求的模型拒答后由另一个模型接着回答，回复里有一个 fallback 内容块写明换成了谁。
+    流式回复里它是一个 content_block_start 事件（开头的 message_start 仍是原模型）；非流式时在 content 列表里。"""
+    if not isinstance(obj, dict):
+        return None
+    blocks = [obj.get("content_block")] if obj.get("type") == "content_block_start" else obj.get("content")
+    for b in reversed(blocks if isinstance(blocks, list) else []):       # 可能连续换了几次，以最后一个为准
+        if isinstance(b, dict) and b.get("type") == "fallback" and isinstance(b.get("to"), dict):
+            m = b["to"].get("model")
+            return m if isinstance(m, str) and m else None
+    return None
+
+
 def extract_response_models(obj: Any) -> list[str]:
     """从一个回复对象（或一个流式事件）里取出声明的模型名。"""
     out: list[str] = []
@@ -156,6 +178,12 @@ def extract_response_models(obj: Any) -> list[str]:
         r = obj.get("response")                    # Responses API 事件
         if isinstance(r, dict) and isinstance(r.get("model"), str) and r["model"]:
             out.append(r["model"])
+        s = obj.get("message") if obj.get("type") == "message_start" else None      # Claude 流式回复的第一个事件
+        if isinstance(s, dict) and isinstance(s.get("model"), str) and s["model"]:
+            out.append(s["model"])
+        fb = fallback_model(obj)
+        if fb and fb not in out:
+            out.append(fb)
     _walk_slugs(obj, out)                          # ChatGPT 网页 / 桌面端
     return out
 
@@ -186,6 +214,7 @@ class ModelScanner:
         self.sse: bool | None = True if "event-stream" in content_type.lower() else None   # None：看到正文开头再定
         self.raw: bytearray | None = bytearray() if keep_raw else None
         self.truncated = False
+        self.fallback: str | None = None  # Claude 服务端回退后实际回答的模型
         self._models: dict[str, None] = {}
         self._body = bytearray()          # 非 SSE 的正文；或还没判断类型前收到的数据
         self._line = bytearray()          # SSE：未收完的一行
@@ -276,6 +305,10 @@ class ModelScanner:
             obj = json.loads(text)
         except ValueError:
             return
+        self._collect(obj)
+
+    def _collect(self, obj: Any) -> None:
+        self.fallback = fallback_model(obj) or self.fallback
         for m in extract_response_models(obj):
             self._models.setdefault(m, None)
 
@@ -296,8 +329,8 @@ class ModelScanner:
             self._dispatch()
         elif self._body:
             body, self._body = bytes(self._body), bytearray()
-            for m in collect_response_models(parse_payloads(body, self.content_type)):
-                self._models.setdefault(m, None)
+            for obj in parse_payloads(body, self.content_type):
+                self._collect(obj)
         return list(self._models)
 
 

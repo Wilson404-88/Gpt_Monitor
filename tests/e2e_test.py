@@ -125,6 +125,9 @@ class FakeOpenAI(BaseHTTPRequestHandler):
             self._chunk(sse)
             self._chunk(b"")
             return
+        if self.path.endswith("/v1/messages"):
+            self._claude(body, reply, mode)
+            return
         if not body.get("stream"):
             obj = {"id": "chatcmpl-1", "object": "chat.completion", "choices": []}
             if mode != "nomodel":
@@ -145,6 +148,29 @@ class FakeOpenAI(BaseHTTPRequestHandler):
                 time.sleep(1.0)
             self._chunk(f"data: {json.dumps({'model': reply, 'choices': [{'delta': {'content': str(i)}}]})}\n\n".encode())
         self._chunk(b"data: [DONE]\n\n")
+        self._chunk(b"")
+
+    def _claude(self, body: dict, reply: str, mode: str) -> None:
+        """Anthropic Messages 接口。mode=fallback：请求的模型拒答后由 claude-sonnet-4-5 接着回答。"""
+        block = {"type": "fallback", "from": {"model": body.get("model")}, "to": {"model": "claude-sonnet-4-5"}}
+        self.send_response(200)
+        if not body.get("stream"):
+            data = json.dumps({"id": "msg_1", "type": "message", "role": "assistant", "model": reply,
+                               "content": [{"type": "text", "text": "hi"}]}).encode()
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        events = [{"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": reply, "content": []}},
+                  {"type": "content_block_start", "index": 0, "content_block": block if mode == "fallback" else {"type": "text", "text": ""}},
+                  {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+                  {"type": "message_stop"}]
+        self.send_header("content-type", "text/event-stream; charset=utf-8")
+        self.send_header("transfer-encoding", "chunked")
+        self.end_headers()
+        for e in events:
+            self._chunk(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode())
         self._chunk(b"")
 
     def do_GET(self):
@@ -395,6 +421,17 @@ def main() -> int:
         time.sleep(1.5)
         check(any("按请求内容识别出模型调用：POST localhost/v9/brand-new-endpoint" in l for l in out_lines),
               "m 接口路径不认识时按请求内容识别")
+        # p Claude 的 Messages 接口：默认不检查；运行中改配置打开后，不重启也生效
+        st, _, _, _ = c.post("/v1/messages", {"model": "claude-opus-4-5", "messages": []}, {"x-reply-model": "claude-haiku-4-5"})
+        check(st == 200, "p 没打开「检查 Claude」时照常转发（不应出现记录）")
+        time.sleep(1)
+        cfg_path.write_text(json.dumps({**cfg, "check_claude": True}), encoding="utf-8")
+        time.sleep(3)           # 插件每隔约 2 秒检查一次配置文件
+        c.post("/v1/messages", {"model": "claude-haiku-4-5", "messages": []}, {"x-reply-model": "claude-haiku-4-5-20251001"})
+        st, data, _, _ = c.post("/v1/messages", {"model": "claude-opus-4-5", "stream": True, "messages": []})
+        check(data.count(b"event:") == 4, "p Claude 流式内容完整转发")
+        c.post("/v1/messages", {"model": "claude-opus-4-5", "stream": True, "messages": []}, {"x-reply-model": "claude-sonnet-4-5"})
+        c.post("/v1/messages", {"model": "claude-opus-4-5", "stream": True, "messages": []}, {"x-mode": "fallback"})
         # o 目标服务器在 TLS 握手时断开（相当于代理节点连不上）：偶发一次只记 errors.log，连续 3 次才在 monitor.log 提示
         closer = socket.socket()
         closer.bind(("127.0.0.1", 0))
@@ -457,19 +494,25 @@ def main() -> int:
         ("chat.completions", "gpt-4o", ("gpt-4o",), "match"),
         ("chat.completions", "gpt-4o", (), "incomplete"),
         ("chat.completions", "gpt-4o", ("gpt-4o",), "match"),          # m 按请求内容识别
+        ("anthropic.messages", "claude-haiku-4-5", ("claude-haiku-4-5-20251001",), "match"),       # p Claude
+        ("anthropic.messages", "claude-opus-4-5", ("claude-opus-4-5",), "match"),
+        ("anthropic.messages", "claude-opus-4-5", ("claude-sonnet-4-5",), "mismatch"),
+        ("anthropic.messages", "claude-opus-4-5", ("claude-opus-4-5", "claude-sonnet-4-5"), "mismatch"),
     ] + [("chat.completions", "gpt-4o", (), "error")] * 3              # o 目标握手失败（连续 3 次）
     print("日志核对：")
-    check(got == expected, "日志条目与预期一致（claude 请求和透传请求不应出现）")
+    check(got == expected, "日志条目与预期一致（未打开检查时的 claude 请求和透传请求不应出现）")
     if got != expected:
         for g in got:
             print("    实际", g)
+    claude = [r for r in logs if r["kind"] == "anthropic.messages"]
+    check([("服务端回退" in (r["reason"] or "")) for r in claude] == [False, False, False, True], "p 服务端回退的记录写明了原因")
     cancel = [r for r in logs if r["status"] in ("match", "incomplete") and "关闭" in (r["reason"] or "")]
     for r in cancel:
         print(f"    断开记录：{r['status']} http_status={r['http_status']} reason={r['reason']}")
     check(len(cancel) == 2 and cancel[0]["http_status"] == 200, "客户端主动断开的两条记录原因说明正确")
     me = f"({os.getpid()})"
     check(all(r["client"] and r["client"].endswith(me) for r in logs), f"来源进程识别为本测试进程 {me}：{logs[0]['client'] if logs else None}")
-    check(sum(r["streamed"] for r in logs) == 8, f"流式标记（{sum(r['streamed'] for r in logs)}）")
+    check(sum(r["streamed"] for r in logs) == 11, f"流式标记（{sum(r['streamed'] for r in logs)}）")
     check(f"localhost:{sp}" in up.connects and f"127.0.0.1:{sp}" in up.connects,
           f"所有流量都经过上游代理：{sorted(set(up.connects))}")
     check(any("不一致" in l and "gpt-4o-mini" in l for l in out_lines), "控制台打印了不一致提示")

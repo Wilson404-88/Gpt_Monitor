@@ -7,6 +7,8 @@
   2. AI 回复：20 次 8 MB 的流式回复 + 200 次小请求
   3. 非 AI 大流量（同一个被解密的域名上）：3 次 100 MB 下载 + 2 次 50 MB 上传
   4. 长连接 WebSocket：一条连接上 20000 条 1 KB 消息，连接保持打开时测量
+  5. 打开主窗口
+证书用临时目录，没有装进系统，所以全程开着证书安装引导窗口，托盘的「空闲」包含这个窗口。
 """
 from __future__ import annotations
 
@@ -264,6 +266,8 @@ def main() -> int:
         ws_recv(f.read)
         s.close()
         snap("5 全部结束后")
+        subprocess.run(cmd + ["--config", str(cfg_path)], timeout=30)       # 再次启动：已在运行的实例打开主窗口
+        snap("6 打开主窗口")
         n = sum(1 for _ in (tmp / "logs").glob("*.jsonl") for _ in _.open(encoding="utf-8"))
         print(f"耗时：AI 负载 {t_ai:.1f} s，非 AI 大流量 {t_big:.1f} s；日志记录 {n} 条（应为 220）")
         (tmp / "result.json").write_text(json.dumps(rows), encoding="utf-8")

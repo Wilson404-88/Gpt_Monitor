@@ -36,7 +36,7 @@ jobs:
 
       - name: Unit tests
         shell: pwsh
-        run: .venv\Scripts\python.exe -m unittest tests.test_units -v
+        run: .venv\Scripts\python.exe -m unittest tests.test_units tests.test_features -v
 
       - name: Install Inno Setup
         shell: pwsh

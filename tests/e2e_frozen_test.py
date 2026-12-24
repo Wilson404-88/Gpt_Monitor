@@ -6,7 +6,9 @@
 """
 from __future__ import annotations
 
+import ctypes
 import json
+import os
 import ssl
 import subprocess
 import sys
@@ -14,6 +16,7 @@ import tempfile
 import threading
 import time
 from http.server import ThreadingHTTPServer
+from ctypes import wintypes
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,9 +24,11 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from aimon import procinfo  # noqa: E402
+from demo_ui import capture  # noqa: E402
 from e2e_test import Client, FakeOpenAI, free_port, make_server_cert  # noqa: E402
 
 failures: list[str] = []
+TRAY_LOG = Path(os.environ["LOCALAPPDATA"]) / "AIMonitor" / "logs" / "debug" / "tray.log"      # 打包版的界面异常固定写在这里
 
 
 def check(cond, msg):
@@ -42,6 +47,27 @@ def wait_for(cond, timeout):
             pass
         time.sleep(0.3)
     return False
+
+
+def ui_errors() -> list[str]:
+    return [l for l in TRAY_LOG.read_text("utf-8", "replace").splitlines() if " ERROR " in l] if TRAY_LOG.exists() else []
+
+
+def window_of(pid: int, title: str) -> int | None:
+    """pid 这个进程里标题为 title 的可见窗口句柄。"""
+    found: list[int] = []
+    u = ctypes.windll.user32
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(hwnd, _):
+        owner, buf = wintypes.DWORD(), ctypes.create_unicode_buffer(100)
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        u.GetWindowTextW(hwnd, buf, 100)
+        if owner.value == pid and buf.value == title and u.IsWindowVisible(hwnd):
+            found.append(hwnd)
+        return True
+    u.EnumWindows(each, 0)
+    return found[0] if found else None
 
 
 def main() -> int:
@@ -70,6 +96,7 @@ def main() -> int:
         "notify": {"toast": False},
     }), encoding="utf-8")
 
+    n_errors = len(ui_errors())
     print(f"启动 {exe}")
     proc = subprocess.Popen([str(exe), "--config", str(cfg_path)])
     try:
@@ -102,6 +129,22 @@ def main() -> int:
         mlog = tmp / "logs" / "monitor.log"
         text = mlog.read_text("utf-8", "replace") if mlog.exists() else ""
         check("gpt-4o-mini" in text and "Traceback" not in text, "子进程输出写进了 monitor.log，且没有异常堆栈")
+
+        check(window_of(proc.pid, "AI Monitor") is None, "启动时不弹出主窗口")
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        again = subprocess.run([str(exe), "--config", str(cfg_path)], timeout=30)
+        check(again.returncode == 0 and wait_for(lambda: window_of(proc.pid, "AI Monitor"), 10), "再次启动 exe：已在运行的实例显示主窗口")
+        time.sleep(2)
+        shot = tmp / "main_window.png"
+        img = capture(window_of(proc.pid, "AI Monitor"), shot)
+        check(img.size[0] > 600 and len(set(img.resize((64, 64)).get_flattened_data())) > 20, f"主窗口有内容：{shot}")
+        errors = ui_errors()[n_errors:]
+        check(not errors, f"界面没有未处理异常（{TRAY_LOG}）：{errors[-1:]}")
+
+        subprocess.run([str(exe), "--quit"], timeout=40)
+        check(wait_for(lambda: proc.poll() is not None, 5) and not procinfo.listening_pid(pp), "--quit 正常退出，端口释放")
+        proc = subprocess.Popen([str(exe), "--config", str(cfg_path)])
+        check(wait_for(lambda: procinfo.listening_pid(pp), 60), "退出后可以再次启动")
     finally:
         proc.kill()             # 模拟强制结束：Job 对象应连带结束 mitmdump 子进程
         proc.wait(10)

@@ -38,6 +38,9 @@ DEFAULTS: dict = {
     ],
     # 只检查请求模型名匹配此正则的请求（GPT 系列）。
     "gpt_model_pattern": r"^(ft:)?(openai/)?(gpt|chatgpt|o\d|codex|text-davinci|davinci|babbage|computer-use)",
+    # 同时检查 Claude 模型（Anthropic Messages 接口 /v1/messages，以及兼容接口里的 claude-*）。默认关闭。
+    # 官方接口的域名 api.anthropic.com 需要自己加进 intercept_hosts。
+    "check_claude": False,
     "rules": {
         # gpt-4o -> gpt-4o-2024-08-06 这类「请求别名、回复带日期快照」视为一致。
         "allow_snapshot_suffix": True,
@@ -52,8 +55,12 @@ DEFAULTS: dict = {
         "on_missing_response_model": False,  # 回复里找不到模型字段时也通知
         "dedupe_seconds": 60,   # 同一组「站点+请求模型+回复模型」在这段时间内只通知一次
     },
+    # 界面颜色："system" 跟随 Windows，"light" 浅色，"dark" 深色。
+    "theme": "system",
     "log_dir": "logs",
     "cert_dir": "certs",
+    # 判定记录和 dumps 原文保留多少天，0 = 永久保留。
+    "log_retention_days": 0,
     # 单个回复最多缓存多少字节用于解析（流式回复照常实时转发给客户端）。
     "max_capture_bytes": 20_000_000,
     # 把不一致 / 找不到模型的请求与回复原文写到 logs/dumps，便于适配新格式。会包含对话内容。

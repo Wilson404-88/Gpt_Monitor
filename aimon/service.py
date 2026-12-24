@@ -18,12 +18,12 @@ import threading
 import time
 from collections import deque
 from ctypes import wintypes
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Callable
 
 from . import procinfo, sysproxy, userenv
-from . import debuglog
+from . import debuglog, records
 from .console import safe_print
 from .config import APP_DIR, DEFAULT_CONFIG_PATH, FROZEN, load_config, update_config
 
@@ -320,6 +320,7 @@ class MonitorService:
         self._upstream_down = False
         self._fallback_from: str | None = None   # 上游（本机 Clash 等）连不上而临时改直连时，原来的上游
         self._ticks = 0
+        self._purged_on: date | None = None
         # 托盘程序设置：异常断电等来不及恢复时，下次登录由 Windows 执行这条命令恢复系统代理（RunOnce）
         self.restore_cmd: str | None = None
 
@@ -372,6 +373,7 @@ class MonitorService:
             "upstream_fallback": self._fallback_from,
             "sysproxy_active": self.sysproxy_active,
             "cli_env_active": self.cli_env_active,
+            "upstream_down": self._upstream_down,
             "gave_up": self.gave_up,
             "last_error": self.last_error,
         }
@@ -794,6 +796,19 @@ class MonitorService:
                            "重新打开代理软件即可，或在设置里把上游改为自动 / 直连")
                 self.on_change()
 
+    # ---- 日志保留
+
+    def _purge_logs(self) -> None:
+        """按设置删除过期的判定记录，每天最多一次；没设置保留天数时什么也不做。"""
+        self._purged_on = date.today()
+        try:
+            removed = records.purge(self.cfg["log_dir"], int(self.cfg.get("log_retention_days") or 0))
+        except (TypeError, ValueError, OSError) as e:       # 配置写错或目录读不了：不删除，也不影响监控启动
+            self.log(f"没有清理过期记录：{e}")
+            return
+        if removed:
+            self.log(f"已删除 {len(removed)} 个超过 {self.cfg['log_retention_days']} 天的记录文件")
+
     # ---- 对外接口
 
     def start(self) -> None:
@@ -802,6 +817,7 @@ class MonitorService:
                 return
             self.cfg = self._load()
             self.last_error = None
+            self._purge_logs()
             self._ensure_port_free()
             ensure_ca(self.cfg["cert_dir"])
             win = sys.platform == "win32"
@@ -878,6 +894,8 @@ class MonitorService:
             old = self.cfg
             self.cfg = self._load()
             new = self.cfg
+            if old["log_retention_days"] != new["log_retention_days"]:
+                self._purge_logs()
             if not self.running:
                 self.on_change()
                 return
@@ -919,6 +937,8 @@ class MonitorService:
                 self._ticks += 1
                 if self._ticks % 7 == 0 and self.running:     # 约每 10 秒；连接检测可能要 2 秒，放在锁外
                     self.check_upstream()
+                    if self._purged_on != date.today():
+                        self._purge_logs()
             except Exception as e:  # noqa: BLE001  守护线程不能因单次异常退出
                 self.dbg.exception("后台检查出错")
                 self._warn(f"后台检查出错：{e}（详见 logs\\debug\\service.log）")

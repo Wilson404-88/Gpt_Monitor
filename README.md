@@ -7,7 +7,18 @@
 CLI（codex、Python/Node 脚本）──(HTTPS_PROXY)──┤→ AI Monitor 127.0.0.1:8899 ──→ 上游代理（Clash 等，可选）──→ 目标站点
 ```
 
-当前只检查 GPT 系列模型（`gpt-*`、`o1/o3/o4*`、`chatgpt-*`、`codex*` 等，见 `gpt_model_pattern`），其他模型的请求原样放行，不记录。仅支持 Windows 10 / 11。
+默认检查 GPT 系列模型（`gpt-*`、`o1/o3/o4*`、`chatgpt-*`、`codex*` 等，见 `gpt_model_pattern`），也可以在设置里打开对 [Claude 模型](#claude-模型)的检查；其他模型的请求原样放行，不记录。仅支持 Windows 10 / 11。
+
+![概览](docs/overview_light.png)
+
+<details>
+<summary>更多截图（记录、连接自检、深色主题；均为示例数据）</summary>
+
+![记录](docs/records_dark.png)
+
+![连接自检](docs/health_light.png)
+
+</details>
 
 ## 安装
 
@@ -34,15 +45,28 @@ python -m venv .venv
 .venv\Scripts\pythonw.exe tray_app.py        # 启动托盘程序
 ```
 
-源码运行时，配置、日志和证书都在项目目录下（`config.json`、`logs\`、`certs\`、`state\`，已在 `.gitignore` 中排除）。`config.json` 不存在时使用默认值，在设置窗口保存后自动生成；各项说明见 `config.example.json`。托盘「设置 → 通知与日志 → 在桌面创建快捷方式」可以生成启动快捷方式。
+源码运行时，配置、日志和证书都在项目目录下（`config.json`、`logs\`、`certs\`、`state\`，已在 `.gitignore` 中排除）。`config.json` 不存在时使用默认值，在设置窗口保存后自动生成；各项说明见 `config.example.json`。主窗口「设置 → 外观与关于 → 在桌面创建快捷方式」可以生成启动快捷方式。
 
 ## 托盘程序
 
-程序没有窗口，图标常驻在任务栏右下角的通知区域；如果没看到，点 `^` 展开隐藏的图标。
+程序在后台运行，启动时不弹窗口，图标常驻在任务栏右下角的通知区域；如果没看到，点 `^` 展开隐藏的图标。已经在运行时再次启动程序，会直接打开主窗口。
 
 图标颜色：绿色表示正常监控中；**红色带 `!`** 表示有新的「不一致」，打开记录后恢复；橙色表示根证书未安装，或系统代理被其他程序抢走；灰色表示已暂停或正在启动。
 
-**左键单击**打开记录窗口。**右键菜单**：
+**左键单击**图标打开主窗口；有新的「不一致」时直接转到记录页，点「不一致」的系统通知也一样。关闭主窗口后程序继续在后台监控。
+
+### 主窗口
+
+| 页面 | 内容 |
+|---|---|
+| 概览 | 运行状态、暂停 / 开始；检测范围和通知的开关；今天 / 7 天 / 30 天的检查次数、不一致次数、一致率和趋势图；不一致的对应关系、按站点汇总（双击一行转到对应的记录）。证书没装、上游代理连不上、系统代理被抢走时，顶部有提示和处理按钮 |
+| 记录 | 最近 5000 条记录。可以搜索（空格分开的多个词要同时出现），按结果、站点、时间筛选，点表头排序；选中一条看详情。「导出 CSV」导出当前筛选出的记录；「以后视为一致」把选中的不一致加进允许的对应关系；「复制 JSON」复制整条记录 |
+| 连接自检 | 逐项检查监控服务、根证书、系统代理、上游代理、命令行环境变量、日志目录，并经本工具实际访问一次 `api.openai.com`（不带密钥，不产生费用），给出结论和处理办法 |
+| 设置 | 常规（开机自启、重新接管、上游代理、端口、根证书）/ 监控域名 / 判定规则 / 通知与日志 / 外观与关于（浅色、深色或跟随系统，检查更新） |
+
+「一致率」= 一致 ÷（一致 + 不一致），未比对、失败和未完成的不计入。「检查更新」只在点按钮时访问 GitHub，不会自动下载或安装。
+
+### 右键菜单
 
 | 菜单项 | 作用 |
 |---|---|
@@ -50,9 +74,8 @@ python -m venv .venv
 | 检测浏览器 / 桌面应用（系统代理） | 开：把 Windows 系统代理指向本工具；关：恢复原系统代理 |
 | 检测命令行工具（环境变量） | 开：把 `HTTPS_PROXY`、证书路径等写入**当前用户环境变量**，对之后新开的终端生效（已经打开的终端不受影响，需要重开）；关闭、暂停或退出时恢复原值 |
 | 模型不一致时通知 | 系统通知开关（记录和红色图标不受影响） |
-| 查看记录… | 最近 1000 条记录，可只看异常，双击查看详情 |
+| 打开主窗口 / 查看记录… / 连接自检… / 设置… | 打开主窗口的对应页面 |
 | 添加中转站域名… | 粘贴域名或接口地址，例如 `https://api.example.com/v1`，立即生效 |
-| 设置… | 常规（开关、上游代理、端口、根证书、开机自启）/ 监控域名 / 判定规则 / 通知与日志 |
 | 打开日志目录 | 打开日志目录（源码运行为项目下的 `logs\`，安装版为 `%LOCALAPPDATA%\AIMonitor\logs`） |
 | ⚠ 安装根证书（必需）/ 根证书已安装 | 打开安装引导（一键安装 / 手动安装 / 命令行三种方法）。启动时检测到没装会自动弹出；装在当前用户名下，不需要管理员 |
 | 开机自动启动 | 写入当前用户的启动项 |
@@ -163,7 +186,7 @@ codex ...                    # 之后在这个窗口里运行的程序都会经�
 
 客户端在收到回复之后主动关闭连接（ChatGPT 网页收完回复会取消这条流，日志里是 `stream reset by client (CANCEL)`），按已收到的内容正常判定，`reason` 里会注明「连接被客户端提前关闭」。
 
-可以在 `rules.aliases` 里放行特定的对应关系，例如 `{"gpt-5": ["gpt-5-thinking*"]}`。如果不接受日期快照，把 `allow_snapshot_suffix` 设为 `false`。
+可以放行特定的对应关系：在记录页选中一条不一致，点「以后视为一致」；或在 `rules.aliases` 里填写，例如 `{"gpt-5": ["gpt-5-thinking*"]}`。如果不接受日期快照，把 `allow_snapshot_suffix` 设为 `false`。
 
 能识别的接口：
 
@@ -171,6 +194,15 @@ codex ...                    # 之后在这个窗口里运行的程序都会经�
 - `chatgpt.com/backend-api/codex/responses`：用 ChatGPT 账号登录的 Codex。
 - Responses API 的 WebSocket 传输。
 - `chatgpt.com/backend-api/(f/)conversation`：ChatGPT 网页版和桌面端，从回复中的 `model_slug` 取实际模型。
+- `.../v1/messages`：Anthropic Messages 接口，需要打开对 Claude 模型的检查。
+
+### Claude 模型
+
+在「设置 → 判定规则」打开「同时检查 Claude 模型」（`check_claude: true`）后，Messages 接口和 OpenAI 兼容接口里的 `claude-*` 也会检查，保存后立即生效。用官方接口时，还要把 `api.anthropic.com` 加进监控域名。
+
+- 日期快照同样视为一致，例如 `claude-haiku-4-5` → `claude-haiku-4-5-20251001`。
+- 使用 Claude 接口的「服务端回退」功能时，请求的模型拒答后会由另一个模型接着回答，回复里有一个 `fallback` 内容块写明换成了哪个模型。这种情况记为不一致，并在说明里注明是服务端回退。
+- 已用 Claude Code 的真实流量验证过「一致」的判定；不一致和服务端回退按 Anthropic 的公开接口文档实现，只用模拟服务器测试过。
 
 ## 日志
 
@@ -187,11 +219,12 @@ codex ...                    # 之后在这个窗口里运行的程序都会经�
   | `tray.log` | 托盘 | 界面的未处理异常；退出过程（收到哪种关闭请求、服务何时停止） |
 
 - `debug_dump: true` 时，判定为不一致或回复无模型的请求，其请求和回复原文会写入日志目录下的 `dumps\`。原文包含对话内容，排查完记得关掉。
+- 默认永久保留判定记录。在「设置 → 通知与日志」设了保留天数（`log_retention_days`）后，超期的 `YYYYMMDD.jsonl` 和 `dumps\` 里的原文会在启动时和每天自动删除，目录里的其他文件不受影响。
 - **导出诊断包**：托盘菜单「导出诊断包」（控制台版：`run_monitor.py diag`）把版本、系统代理、上游判断、证书状态、配置（密码和网址里的账号已抹掉）、上述日志和最近的判定记录打成一个 zip 放到桌面，发给开发者即可。不包含对话内容和证书私钥。
 
 ## 聊天后没有任何记录
 
-先看 `monitor.log`（托盘菜单「打开日志目录」）。看不明白就用托盘菜单「导出诊断包」，把桌面上的 zip 发给开发者。
+先用主窗口的「连接自检」，它会指出是证书、系统代理、上游代理还是节点的问题。各项都正常时再看 `monitor.log`（托盘菜单「打开日志目录」）。看不明白就用托盘菜单「导出诊断包」，把桌面上的 zip 发给开发者。
 
 | 日志里看到的 | 说明 | 处理 |
 |---|---|---|
@@ -224,7 +257,7 @@ codex ...                    # 之后在这个窗口里运行的程序都会经�
 
 ## 资源占用
 
-用 `tests\bench_memory.py` 测量（打包版，私有内存）：托盘进程空闲约 35 MB，打开窗口后约 40 MB；监控子进程空闲约 60 MB（子进程不加载托盘用的 tkinter / PIL）。安装后约 67 MB，安装包约 26 MB（不打包 mitmproxy 的网页版 / 终端版界面、PIL 的 AVIF / WebP 解码库和 Tcl 的时区 / 多语言资源）。经过监控的非 AI 流量（页面资源、上传下载）一律流式转发，不在内存里缓存；AI 回复边转发边解析，只缓存未收完的一个事件；长连接 WebSocket 不保留历史消息。因此下载几百 MB 的文件、长时间对话时，子进程内存基本不变（基准测试中峰值约 110 MB）。
+用 `tests\bench_memory.py` 测量（打包版，私有内存）：托盘进程空闲约 36 MB，打开主窗口后约 45 MB；监控子进程空闲约 60 MB（子进程不加载托盘用的 tkinter / PIL）。安装后约 69 MB，安装包约 26 MB（不打包 mitmproxy 的网页版 / 终端版界面、PIL 的 AVIF / WebP 解码库和 Tcl 的时区 / 多语言资源）。经过监控的非 AI 流量（页面资源、上传下载）一律流式转发，不在内存里缓存；AI 回复边转发边解析，只缓存未收完的一个事件；长连接 WebSocket 不保留历史消息。因此下载几百 MB 的文件、长时间对话时，子进程内存基本不变（基准测试中峰值约 110 MB）。
 
 ## 测试
 
@@ -235,6 +268,7 @@ codex ...                    # 之后在这个窗口里运行的程序都会经�
 .venv\Scripts\python.exe tests\e2e_clash_test.py <clash 或 mihomo 内核 exe>   # 经真实 Clash 内核的链路测试，用临时配置，不改系统代理
 .venv\Scripts\python.exe tests\e2e_tray_test.py        # 托盘程序进程内测试（系统设置用模拟），会短暂出现图标和窗口
 .venv\Scripts\python.exe tests\e2e_frozen_test.py      # 测试打包好的 dist\AIMonitor\AIMonitor.exe（先运行 build.ps1）
+.venv\Scripts\python.exe tests\demo_ui.py docs light     # 用假数据渲染各个页面并截图（检查界面、生成本文配图），不启动代理
 .venv\Scripts\python.exe tests\bench_memory.py         # 内存基准：打包版托盘和子进程在固定负载下的内存（--source 测源码版）
 ```
 
@@ -261,11 +295,13 @@ powershell -ExecutionPolicy Bypass -File build.ps1     # 加 -NoInstaller 只生
 |---|---|
 | `tray_app.py` | 托盘程序（也是打包后 `AIMonitor.exe` 的入口） |
 | `aimon\service.py` | 监控服务：证书、mitmdump 子进程、系统代理接管 / 跟随 / 恢复、CLI 环境变量（托盘版和控制台版共用） |
-| `aimon\ui.py`、`aimon\logtail.py` | 记录窗口、设置窗口；读取日志 |
+| `aimon\ui\` | 主窗口（概览、记录、连接自检、设置）、证书安装引导、主题和控件 |
+| `aimon\records.py`、`aimon\logtail.py` | 判定记录的读取、筛选、统计、导出 CSV、过期清理；托盘跟踪新记录 |
+| `aimon\health.py`、`aimon\updater.py` | 连接自检；检查更新 |
 | `aimon\userenv.py` | 读写当前用户环境变量 |
 | `run_monitor.py` | 控制台版启动器及 install-cert / restore-proxy 等命令 |
 | `monitor_addon.py`、`aimon\addon.py` | mitmproxy 插件：识别请求、边转发边缓存回复、判定、通知、日志 |
-| `aimon\gpt_rules.py` | GPT 接口识别、模型字段提取、一致性规则（纯函数） |
+| `aimon\gpt_rules.py` | GPT / Claude 接口识别、模型字段提取、一致性规则（纯函数） |
 | `aimon\sysproxy.py` | 读写 Windows 系统代理 |
 | `aimon\procinfo.py` | 由连接端口查发起请求的进程 |
 | `aimon\notifier.py` | Windows 通知 |

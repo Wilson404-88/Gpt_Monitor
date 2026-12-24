@@ -16,7 +16,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
-from . import __version__, sysproxy
+from . import __version__, health, sysproxy
 from .config import FROZEN
 
 _USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s:]+(?::[^/@\s]*)?@")
@@ -96,6 +96,8 @@ def export(cfg: dict, dest_dir: str | Path, status: dict | None = None, messages
     state_dir = Path(cfg.get("_config_path") or "config.json").resolve().parent / "state"
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("info.txt", _info(cfg, status))
+        # 不联网的自检项；绕过列表里的地址可能是用户的私人域名，这一项在 info.txt 里只记与监控有关的条目
+        z.writestr("self_check.txt", redact(health.as_text(health.run_all(cfg, status or {}, network=False))))
         z.writestr("config.json", json.dumps(_safe_config(cfg), ensure_ascii=False, indent=2))
         if messages:
             z.writestr("recent_messages.txt", redact("\n".join(messages)))

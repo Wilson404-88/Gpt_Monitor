@@ -1,4 +1,4 @@
-"""AI Monitor 托盘程序：常驻任务栏通知区域，右键菜单切换检测项、打开设置 / 记录 / 日志目录。
+"""AI Monitor 托盘程序：常驻任务栏通知区域，左键打开主窗口，右键菜单切换检测项。
 
 源码运行：.venv\\Scripts\\pythonw.exe tray_app.py（无控制台窗口）。
 打包后的 AIMonitor.exe 也从这里进入，另外支持两个内部参数：
@@ -17,10 +17,9 @@ import time
 import tkinter as tk
 import traceback
 from collections import Counter
-from datetime import datetime
 from pathlib import Path
 from tkinter import font as tkfont
-from tkinter import messagebox, simpledialog
+from tkinter import messagebox
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
@@ -33,7 +32,7 @@ from aimon import service as svc  # noqa: E402
 from aimon.config import APP_DIR, DATA_DIR, DEFAULT_CONFIG_PATH, FROZEN, load_config  # noqa: E402
 from aimon.logtail import LogTail  # noqa: E402
 from aimon.notifier import Notifier, toast  # noqa: E402
-from aimon.ui import CertGuideWindow, RecordsWindow, SettingsWindow, _raise, open_path  # noqa: E402
+from aimon.ui import CertGuideWindow, MainWindow, open_path, raise_window, theme  # noqa: E402
 
 APP = "AI Monitor"
 ICON_FILE = APP_DIR / "assets" / "aimon.ico"
@@ -41,7 +40,9 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "AIMonitor"
 COLORS = {"ok": (34, 160, 90), "alert": (217, 48, 37), "warn": (232, 137, 12), "off": (138, 138, 138)}
 WM_QUERYENDSESSION, WM_ENDSESSION, WM_CLOSE = 0x0011, 0x0016, 0x0010
+WM_TRAY_NOTIFY, NIN_BALLOONUSERCLICK = 0x040B, 0x0405      # pystray 的托盘消息；用户点了气泡通知
 QUIT_EVENT = "Local\\AIMonitorQuit"
+SHOW_EVENT = "Local\\AIMonitorShow"
 QUIT_TIMEOUT = 25           # 退出时停止服务的最长等待（秒），超时就紧急恢复系统设置后直接退出
 
 
@@ -121,12 +122,6 @@ def create_shortcut(lnk: Path) -> None:
                    check=True, creationflags=svc.CREATE_NO_WINDOW)
 
 
-def desktop_dir() -> Path:
-    buf = ctypes.create_unicode_buffer(260)
-    ctypes.windll.shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf)   # CSIDL_DESKTOPDIRECTORY
-    return Path(buf.value)
-
-
 # ------------------------------------------------------------------ 托盘程序
 
 class TrayApp:
@@ -142,24 +137,32 @@ class TrayApp:
             except tk.TclError:
                 pass
         self.root.report_callback_exception = lambda *a: _log_exc("tk", *a)
+        try:
+            self.root.iconbitmap(default=str(ensure_icon_file()))       # 之后创建的窗口都用这个图标
+        except (tk.TclError, OSError):
+            pass
         self.ui_q: queue.Queue = queue.Queue()
         self.service = svc.MonitorService(self.config_path, embedded=True,
                                           on_change=self.refresh, on_warning=self._on_warning)
         exe, args = launcher()
         self.service.restore_cmd = f'"{exe}" {args} --restore --config "{self.config_path}"'.replace("  ", " ")
         self.tail = LogTail(self.service.cfg["log_dir"])
+        self.last_record: dict | None = None        # 今天最近的一条，概览页显示
         self.counts: Counter = Counter()
         self.unseen = 0
+        self.last_alert: str | None = None
         self.busy: str | None = "正在启动…"
         self.cert_ok = svc.ca_installed(self.service.cfg["cert_dir"])
         self.notifier = self._make_notifier()
         self.icon: pystray.Icon | None = None
         self._icon_ready = threading.Event()
-        self.records_win: RecordsWindow | None = None
-        self.settings_win: SettingsWindow | None = None
+        self.main_win: MainWindow | None = None
         self.cert_win: CertGuideWindow | None = None
         self._cert_checked = time.monotonic()
         self._quitting = False
+        self._toast_opens_records = False           # 最近一条通知是「不一致」：点它直接打开记录
+        self.autostart_get = lambda: autostart_enabled()
+        self.autostart_set = lambda on: set_autostart(on)
 
     @property
     def cfg(self) -> dict:
@@ -167,12 +170,13 @@ class TrayApp:
 
     def _make_notifier(self) -> Notifier:
         n = self.cfg["notify"]
-        return Notifier(n.get("toast", True), n.get("popup", False), n.get("dedupe_seconds", 60), sender=self._send_notify)
+        return Notifier(n.get("toast", True), n.get("popup", False), n.get("dedupe_seconds", 60),
+                        sender=lambda title, body: self._send_notify(title, body, opens_records=True))
 
     # ---- 启动
 
     def run(self) -> None:
-        threading.Thread(target=self._watch_quit_event, name="quit-event", daemon=True).start()
+        threading.Thread(target=self._watch_events, name="events", daemon=True).start()
         threading.Thread(target=self._icon_thread, name="tray-icon", daemon=True).start()
         self._icon_ready.wait(10)
         self._bg(self._start_service, label="正在启动…")
@@ -186,6 +190,14 @@ class TrayApp:
         self.icon._message_handlers[WM_QUERYENDSESSION] = lambda w, l: 1
         self.icon._message_handlers[WM_ENDSESSION] = self._on_end_session
         self.icon._message_handlers[WM_CLOSE] = self._on_close_message
+        tray_notify = self.icon._message_handlers[WM_TRAY_NOTIFY]
+
+        def on_notify(wparam, lparam):
+            if lparam == NIN_BALLOONUSERCLICK:
+                self._on_toast_click()
+                return 0
+            return tray_notify(wparam, lparam)
+        self.icon._message_handlers[WM_TRAY_NOTIFY] = on_notify
 
         def setup(icon):
             icon.visible = True
@@ -205,17 +217,24 @@ class TrayApp:
         except Exception:  # noqa: BLE001  调试日志写不了不影响退出
             pass
 
-    def _watch_quit_event(self) -> None:
-        """AIMonitor.exe --quit 通过命名事件请求本实例正常退出（安装 / 升级前也可以先这样关掉它）。"""
-        k = ctypes.windll.kernel32
+    def _watch_events(self) -> None:
+        """两个命名事件：AIMonitor.exe --quit 请求本实例正常退出；再次启动 AIMonitor.exe 时让本实例显示主窗口。"""
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
         k.CreateEventW.restype = ctypes.c_void_p
-        h = k.CreateEventW(None, True, False, QUIT_EVENT)
-        if not h:
+        handles = (ctypes.c_void_p * 2)(k.CreateEventW(None, True, False, QUIT_EVENT),
+                                        k.CreateEventW(None, False, False, SHOW_EVENT))     # 后者触发一次后自动复位
+        if not all(handles):
             return
-        while k.WaitForSingleObject(ctypes.c_void_p(h), 1000) != 0:     # WAIT_OBJECT_0
-            if getattr(self, "_exiting", False):
+        while not getattr(self, "_exiting", False):
+            r = k.WaitForMultipleObjects(2, handles, False, 1000)
+            if r == 0:
+                self._request_quit("收到 --quit 请求")
                 return
-        self._request_quit("收到 --quit 请求")
+            if r == 1:
+                self._open_main()
+            elif r != 0x102:            # WAIT_TIMEOUT 以外的返回值说明句柄有问题，避免空转
+                self._trace(f"等待命名事件失败：{r}，错误 {ctypes.get_last_error()}")
+                return
 
     def _on_end_session(self, wparam, lparam):
         if wparam:          # 真的要注销 / 关机：立即恢复系统代理和环境变量
@@ -225,7 +244,7 @@ class TrayApp:
     def _start_service(self) -> None:
         self.service.start()
         if not self.cert_ok:
-            self._ui(self._show_cert_guide)      # 没装根证书：打开安装引导
+            self._ui(self.show_cert_guide)      # 没装根证书：打开安装引导
 
     # ---- 菜单
 
@@ -233,22 +252,24 @@ class TrayApp:
         I = pystray.MenuItem
         return pystray.Menu(
             I(lambda i: self._status_text(), None, enabled=False),
-            I(lambda i: self._count_text(), self._open_records, default=True),
+            I(lambda i: self._count_text(), self._open_main, default=True),
             pystray.Menu.SEPARATOR,
             I("检测浏览器 / 桌面应用（系统代理）", self._toggle("set_system_proxy"),
               checked=lambda i: bool(self.cfg["set_system_proxy"])),
             I("检测命令行工具（环境变量）", self._toggle("cli_env"), checked=lambda i: bool(self.cfg["cli_env"])),
             I("模型不一致时通知", self._toggle_notify, checked=lambda i: bool(self.cfg["notify"]["toast"])),
             pystray.Menu.SEPARATOR,
+            I("打开主窗口", self._open_main),
             I("查看记录…", self._open_records),
+            I("连接自检…", lambda icon, item: self._show_page("health")),
             I("添加中转站域名…", self._add_host),
-            I("设置…", self._open_settings),
-            I("打开日志目录", self._open_log_dir),
-            I("导出诊断包（发给开发者排查问题）", self._export_diag),
+            I("设置…", lambda icon, item: self._show_page("settings")),
+            I("打开日志目录", self.open_log_dir),
+            I("导出诊断包（发给开发者排查问题）", self.export_diag),
             I(lambda i: "根证书已安装（查看说明）" if self.cert_ok else "⚠ 安装根证书（必需）", self._install_cert),
             I("开机自动启动", self._toggle_autostart, checked=lambda i: autostart_enabled()),
             pystray.Menu.SEPARATOR,
-            I(lambda i: "暂停监控" if self.service.running else "开始监控", self._toggle_pause,
+            I(lambda i: "暂停监控" if self.service.running else "开始监控", self.toggle_pause,
               enabled=lambda i: self.busy is None),
             I("退出", self._quit),
         )
@@ -287,6 +308,7 @@ class TrayApp:
         return "ok"
 
     def refresh(self) -> None:
+        self._ui(self._tick_window)
         if not self.icon:
             return
         try:
@@ -304,7 +326,23 @@ class TrayApp:
 
     # ---- 通知
 
-    def _send_notify(self, title: str, body: str) -> None:
+    @functools.cached_property
+    def theme(self) -> theme.Theme:
+        """界面主题。第一次打开窗口时才创建（会生成一批控件图片），只在界面线程里使用。"""
+        return theme.get(self.root, self.cfg["theme"])
+
+    def _tick_window(self) -> None:
+        if self._window_open():
+            self.main_win.tick()
+
+    def _on_toast_click(self) -> None:
+        if self._toast_opens_records:
+            self._open_records()
+        else:
+            self._open_main()
+
+    def _send_notify(self, title: str, body: str, opens_records: bool = False) -> None:
+        self._toast_opens_records = opens_records
         try:
             # 正在退出时托盘图标马上会被移除，气泡通知会跟着消失：改用系统通知（留在通知中心）
             if self.icon and self.icon.visible and not getattr(self, "_exiting", False):
@@ -339,8 +377,10 @@ class TrayApp:
     def _ui(self, fn) -> None:
         self.ui_q.put(fn)
 
+    ui = _ui            # 各页面的后台线程用它把结果交回界面线程
+
     def _pump(self) -> None:
-        while True:
+        while not self._quitting:           # 退出后根窗口已销毁，队列里剩下的界面更新不再执行
             try:
                 fn = self.ui_q.get_nowait()
             except queue.Empty:
@@ -356,11 +396,15 @@ class TrayApp:
         recs, kind = self.tail.poll()
         if kind == "rollover":
             self.counts.clear()
+            self.last_record = None
         changed = bool(recs) or kind == "rollover"
+        if recs:
+            self.last_record = recs[-1]
         for r in recs:
             self.counts[r.get("status", "?")] += 1
             if kind != "backlog" and r.get("alert"):
                 self.unseen += 1
+                self.last_alert = r.get("status")
                 self._alert(r)
         if changed:
             self.refresh()
@@ -368,6 +412,8 @@ class TrayApp:
         if time.monotonic() - self._cert_checked > (60 if self.cert_ok else 10):
             self._cert_checked = time.monotonic()
             self._set_cert_ok(svc.ca_installed(self.cfg["cert_dir"]))
+        if self._window_open() and self.theme.mode == "system":
+            self.theme.sync_system()        # Windows 切换了浅色 / 深色
         if not self._quitting:
             self.root.after(1000, self._poll_logs)
 
@@ -379,38 +425,58 @@ class TrayApp:
             body += f"\n来源 {r['client']}"
         self.notifier.notify(title, body, f"{r.get('host')}|{r.get('request_model')}|{models}")
 
-    # ---- 菜单动作（在托盘线程里被调用）
+    # ---- 菜单和主窗口的动作（可能在托盘线程里被调用）
 
     def _toggle(self, key: str):
-        def action(icon, item):
-            self._bg(lambda: self.service.apply({key: not bool(self.cfg[key])}), label="正在应用设置…")
-        return action
+        return lambda icon, item: self.apply_setting({key: not bool(self.cfg[key])})
 
-    def _toggle_notify(self, icon, item) -> None:
+    def _toggle_notify(self, icon=None, item=None) -> None:
+        self.apply_setting({"notify": {"toast": not self.cfg["notify"]["toast"]}})
+
+    def apply_setting(self, changes: dict) -> None:
         def run():
-            self.service.apply({"notify": {"toast": not self.cfg["notify"]["toast"]}})
+            self.service.apply(changes)
             self.notifier = self._make_notifier()
-        self._bg(run)
+            if Path(self.cfg["log_dir"]) != self.tail.dir:
+                self.tail = LogTail(self.cfg["log_dir"])
+            if "theme" in changes:
+                self._ui(lambda: self.theme.set_mode(self.cfg["theme"]))
+        self._bg(run, label="正在应用设置…")
+
+    def allow_pair(self, request_model: str, response_models: list[str]) -> None:
+        """记录页「以后视为一致」：把这组对应关系加进判定规则。"""
+        aliases = {k: list(v) for k, v in (self.cfg["rules"].get("aliases") or {}).items()}
+        have = aliases.setdefault(request_model, [])
+        have += [m for m in response_models if m not in have]
+        self.apply_setting({"rules": {"aliases": aliases}})
+
+    def retake_sysproxy(self) -> None:
+        """系统代理被反复改回、已停止抢占之后，用户要求重新接管：关掉再打开一次。"""
+        def run():
+            self.service.apply({"set_system_proxy": False})
+            self.service.apply({"set_system_proxy": True})
+        self._bg(run, label="正在应用设置…")
 
     def _toggle_autostart(self, icon, item) -> None:
         set_autostart(not autostart_enabled())
         self.refresh()
 
-    def _toggle_pause(self, icon, item) -> None:
+    def toggle_pause(self, icon=None, item=None) -> None:
         if self.service.running:
             self._bg(self.service.stop, label="正在停止…")
         else:
             self._bg(self.service.start, label="正在启动…")
 
     def _install_cert(self, icon=None, item=None) -> None:
-        self._ui(self._show_cert_guide)
+        self._ui(self.show_cert_guide)
 
-    def _show_cert_guide(self) -> None:
+    def show_cert_guide(self) -> None:
         if self.cert_win is not None and self.cert_win.winfo_exists():
             self.cert_win.recheck()
-            _raise(self.cert_win)
+            raise_window(self.cert_win)
             return
-        pem, cer, _ = svc.ca_files(self.cfg["cert_dir"])
+        self.theme.sync_system()
+        _, cer, _ = svc.ca_files(self.cfg["cert_dir"])
         self.cert_win = CertGuideWindow(
             self.root, cer, svc.install_command(self.cfg["cert_dir"]),
             is_installed=lambda: svc.ca_installed(self.cfg["cert_dir"]),
@@ -423,7 +489,7 @@ class TrayApp:
             self.cert_ok = ok
             self.refresh()
 
-    def _export_diag(self, icon=None, item=None) -> None:
+    def export_diag(self, icon=None, item=None) -> None:
         def run():
             from aimon import diag
             out = diag.export(self.cfg, desktop_dir(), self.service.status(), list(self.service.messages))
@@ -431,76 +497,60 @@ class TrayApp:
             self._send_notify(f"{APP} 诊断包已导出", f"{out.name}\n已放在桌面，把它发给开发者即可。不包含对话内容和证书私钥。")
         self._bg(run, label="正在导出诊断包…")
 
-    def _open_log_dir(self, icon=None, item=None) -> None:
+    def open_log_dir(self, icon=None, item=None) -> None:
         open_path(self.cfg["log_dir"])
 
+    def _window_open(self) -> bool:
+        return self.main_win is not None and self.main_win.winfo_exists()
+
+    def _show_page(self, page: str, **kw) -> None:
+        """打开主窗口（已打开就切到前台）并转到指定页面。"""
+        def show():
+            if not self._window_open():
+                self.theme.sync_system()
+                self.main_win = MainWindow(self.root, self)
+            self.main_win.goto(page, **kw)
+            self.main_win.show()
+        self._ui(show)
+
+    def _open_main(self, icon=None, item=None) -> None:
+        """左键单击图标、再次启动程序：有新的不一致时直接看记录，否则看概览（窗口已打开时留在当前页面）。"""
+        if self.unseen:
+            self._open_records()
+        else:
+            self._ui(lambda: self._show_page(self.main_win.current if self._window_open() else "overview"))
+
     def _open_records(self, icon=None, item=None) -> None:
-        self.unseen = 0
+        unseen, self.unseen = self.unseen, 0
         self.refresh()
+        if unseen:
+            self._show_page("records", status="mismatch" if self.last_alert == "mismatch" else None, days=1)
+        else:
+            self._show_page("records")
 
-        def show():
-            if self.records_win is not None and self.records_win.winfo_exists():
-                self.records_win.reload()
-                _raise(self.records_win)
-                return
-            self.records_win = RecordsWindow(self.root, self.cfg["log_dir"], self._open_log_dir)
-            _raise(self.records_win)
-        self._ui(show)
-
-    def _open_settings(self, icon=None, item=None) -> None:
-        def show():
-            if self.settings_win is not None and self.settings_win.winfo_exists():
-                _raise(self.settings_win)
-                return
-            self.settings_win = SettingsWindow(
-                self.root, load_config(self.config_path),
-                on_save=self._save_settings,
-                autostart=(autostart_enabled, set_autostart),
-                cert=(lambda: svc.ca_installed(self.cfg["cert_dir"]), self._install_cert_sync, self._uninstall_cert_sync),
-                on_shortcut=self._make_desktop_shortcut,
-                on_open_dir=self._open_log_dir,
-            )
-        self._ui(show)
-
-    def _install_cert_sync(self) -> None:
-        self._show_cert_guide()
-
-    def _uninstall_cert_sync(self) -> None:
-        svc.uninstall_ca(self.cfg["cert_dir"])
-        self.cert_ok = svc.ca_installed(self.cfg["cert_dir"])
-        self.refresh()
-
-    def _save_settings(self, changes: dict) -> None:
+    def uninstall_cert(self) -> None:
         def run():
-            self.service.apply(changes)
-            self.notifier = self._make_notifier()
-            self.tail = LogTail(self.cfg["log_dir"]) if Path(self.cfg["log_dir"]) != self.tail.dir else self.tail
-        self._bg(run, label="正在应用设置…")
+            svc.uninstall_ca(self.cfg["cert_dir"])
+            self._set_cert_ok(svc.ca_installed(self.cfg["cert_dir"]))
+        self._bg(run, label="正在卸载根证书，请在 Windows 弹窗里确认…")
 
-    def _make_desktop_shortcut(self) -> None:
+    def make_desktop_shortcut(self) -> None:
         try:
             lnk = desktop_dir() / f"{APP}.lnk"
             create_shortcut(lnk)
-            messagebox.showinfo(APP, f"已创建：{lnk}", parent=self.settings_win)
-        except Exception as e:  # noqa: BLE001
-            messagebox.showerror(APP, f"创建失败：{e}", parent=self.settings_win)
+            messagebox.showinfo(APP, f"已创建：{lnk}", parent=self.main_win)
+        except (OSError, subprocess.CalledProcessError) as e:
+            messagebox.showerror(APP, f"创建失败：{e}", parent=self.main_win)
 
     def _add_host(self, icon=None, item=None) -> None:
-        def ask():
-            text = simpledialog.askstring(APP, "中转站域名或接口地址（如 https://api.example.com/v1）：", parent=self.root)
-            if not text:
-                return
-            h = svc.normalize_host_entry(text)
-            if not h:
-                messagebox.showwarning(APP, "无法识别的域名")
-                return
-            hosts = list(self.cfg["intercept_hosts"])
-            if h in hosts:
-                self._send_notify(APP, f"{h} 已在监控列表中")
-                return
-            self._bg(lambda: self.service.apply({"intercept_hosts": hosts + [h]}), label="正在应用设置…")
-            self._send_notify(APP, f"已添加监控域名 {h}")
-        self._ui(ask)
+        """打开「设置 → 监控域名」，光标放在输入框里。"""
+        def focus():
+            page = self.main_win.pages["settings"]
+            page.tab.set(1)
+            page.show_tab()
+            page.e_host.focus_set()
+        self._show_page("settings")
+        self._ui(focus)
 
     def _quit(self, icon=None, item=None) -> None:
         self._request_quit("菜单「退出」")
@@ -587,6 +637,19 @@ def request_quit(timeout: float = 40) -> int:
     return 1
 
 
+def show_running_instance() -> bool:
+    """程序已经在运行时再次启动：让它显示主窗口。通知不到（例如它正在退出）时返回 False。"""
+    k = ctypes.windll.kernel32
+    k.OpenEventW.restype = ctypes.c_void_p
+    h = k.OpenEventW(0x0002, False, SHOW_EVENT)        # EVENT_MODIFY_STATE
+    if not h:
+        return False
+    ctypes.windll.user32.AllowSetForegroundWindow(-1)  # 允许已在运行的实例把窗口切到前台
+    ok = bool(k.SetEvent(ctypes.c_void_p(h)))
+    k.CloseHandle(ctypes.c_void_p(h))
+    return ok
+
+
 def _tray_running() -> bool:
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.OpenMutexW.restype = ctypes.c_void_p
@@ -664,7 +727,8 @@ def main() -> int:
     if args.restore:
         return restore(Path(args.config))
     if not _single_instance():
-        ctypes.windll.user32.MessageBoxW(None, "AI Monitor 已经在运行，请在任务栏右下角的通知区域找到它。", APP, 0x40)
+        if not show_running_instance():
+            ctypes.windll.user32.MessageBoxW(None, "AI Monitor 已经在运行，请在任务栏右下角的通知区域找到它。", APP, 0x40)
         return 0
     ensure_icon_file()
     TrayApp(Path(args.config)).run()
