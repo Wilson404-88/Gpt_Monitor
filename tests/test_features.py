@@ -27,6 +27,7 @@ from aimon.addon import AIModelMonitor  # noqa: E402
 from aimon.config import DEFAULTS, load_config  # noqa: E402
 from aimon.ui import settings as ui_settings  # noqa: E402
 from aimon.ui.overview import _pct  # noqa: E402
+from aimon.ui.theme import rounded, stretch  # noqa: E402
 from aimon.ui.widgets import nice_ticks, wrap  # noqa: E402
 from test_units import ServiceTestBase, sse  # noqa: E402
 
@@ -464,6 +465,22 @@ class UiHelpersTest(unittest.TestCase):
         self.assertTrue(all(len(x) <= 10 for x in w("C:\\very\\long\\path\\without\\spaces", 10)))
         self.assertEqual(w("a\nb", 10), ["a", "b"])
         self.assertEqual(w("", 10), [""])
+
+    def test_stretch_keeps_corners(self):
+        """九宫格底图拉宽后，ttk 用到的四角原样保留，中间各行、各列一致（见 theme._build 的 tile）。"""
+        for scale in (1, 1.25, 1.5, 1.75, 2):
+            px = lambda v: max(1, round(v * scale))  # noqa: E731
+            size, b = px(20), px(8)
+            src = rounded(size, size, b, "#ffffff", "#c9ced6", 1, "#f5f6f8")
+            big = stretch(src, px(128), px(40))
+            w, h = big.size
+            self.assertEqual((w, h), (px(128), px(40)))
+            for s_box, b_box in (((0, 0, b, b), (0, 0, b, b)), ((size - b, 0, size, b), (w - b, 0, w, b)),
+                                 ((0, size - b, b, size), (0, h - b, b, h)), ((size - b, size - b, size, size), (w - b, h - b, w, h))):
+                self.assertEqual(src.crop(s_box).tobytes(), big.crop(b_box).tobytes(), (scale, s_box))
+            mid = big.crop((w // 2, 0, w // 2 + 1, h)).tobytes()
+            self.assertTrue(all(big.crop((x, 0, x + 1, h)).tobytes() == mid for x in range(size // 2, w - size // 2)), scale)
+        self.assertEqual(stretch(src, 1, 1).tobytes(), src.tobytes())       # 目标比原图小：不变
 
     def test_percent_never_rounds_up_to_all(self):
         self.assertEqual([_pct(1), _pct(0), _pct(0.99999), _pct(0.5)], ["100%", "0%", "99.9%", "50.0%"])

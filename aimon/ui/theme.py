@@ -96,6 +96,24 @@ def rounded(w: int, h: int, r: float, fill: str, border: str | None = None, line
     return img.resize((w, h), Image.LANCZOS)
 
 
+def _widen(img: Image.Image, w: int) -> Image.Image:
+    sw, sh = img.size
+    if w <= sw:
+        return img
+    m = sw // 2
+    out = Image.new(img.mode, (w, sh))
+    out.paste(img.crop((0, 0, m, sh)), (0, 0))
+    out.paste(img.crop((m, 0, m + 1, sh)).resize((w - sw + 1, sh), Image.NEAREST), (m, 0))
+    out.paste(img.crop((m + 1, 0, sw, sh)), (w - sw + m + 1, 0))
+    return out
+
+
+def stretch(img: Image.Image, w: int, h: int) -> Image.Image:
+    """把圆角矩形正中间的一列、一行复制多份，放大到 w × h。圆角不超过边长的一半时，四角和边框的像素都不变。"""
+    t = Image.Transpose.TRANSPOSE
+    return _widen(_widen(img, w).transpose(t), h).transpose(t)
+
+
 class Theme:
     """整个程序共用一个实例（见 get）。mode：system / light / dark。"""
 
@@ -166,8 +184,15 @@ class Theme:
             keep.append(ph)
             return ph
 
+        # 圆角控件的九宫格底图：ttk 用底图中间（去掉 border）的部分平铺填满控件。底图只有 size 大时，中间只剩几像素，
+        # 一张卡片要贴上千次，每次切换页面都卡顿约 1 秒。所以按 size 画好后再拉宽（卡片和横幅用 panel，其余用 ctl），
+        # 控件的最小尺寸由 element_create 的 width / height 指定，仍是 size
+        def tile(im: Image.Image, wh: tuple[int, int]) -> tk.PhotoImage:
+            return img(stretch(im, *wh))
+
         r = px(6)
-        size = px(20)          # 底图的边长也是控件的最小高度，不能太大
+        size = px(20)
+        panel, ctl = (px(128), px(128)), (px(120), px(40))
         s.configure(".", background=p.bg, foreground=p.text, fieldbackground=p.field, bordercolor=p.border, troughcolor=p.bg,
                     lightcolor=p.bg, darkcolor=p.bg, selectbackground=p.accent, selectforeground="#ffffff", insertcolor=p.text,
                     focuscolor=p.accent, font="TkDefaultFont")
@@ -182,11 +207,13 @@ class Theme:
                                    ("Warn", p.warn_text, "TkDefaultFont"), ("Bad", p.bad_text, "TkDefaultFont")):
                 s.configure(f"{prefix}{kind}.TLabel", background=bg, foreground=fg, font=font)
         cr = px(8)
-        s.element_create("AMCard.bg", "image", img(rounded(size, size, cr, p.card, p.border, 1, p.bg)), border=cr, sticky="nsew")
+        s.element_create("AMCard.bg", "image", tile(rounded(size, size, cr, p.card, p.border, 1, p.bg), panel), border=cr,
+                         width=size, height=size, sticky="nsew")
         s.layout("Panel.TFrame", [("AMCard.bg", {"sticky": "nsew"})])
         s.configure("Panel.TFrame", background=p.card)
         for kind, fill in (("Bad", p.bad_row), ("Warn", p.warn_row)):
-            s.element_create(f"AM{kind}.bg", "image", img(rounded(size, size, cr, fill, None, 1, p.bg)), border=cr, sticky="nsew")
+            s.element_create(f"AM{kind}.bg", "image", tile(rounded(size, size, cr, fill, None, 1, p.bg), panel), border=cr,
+                             width=size, height=size, sticky="nsew")
             s.layout(f"{kind}Banner.TFrame", [(f"AM{kind}.bg", {"sticky": "nsew"})])
             s.configure(f"{kind}Banner.TFrame", background=fill)
             s.configure(f"{kind}Banner.TLabel", background=fill, foreground=p.text)
@@ -195,9 +222,9 @@ class Theme:
         # 按钮
         def button(style: str, normal, hover, press, disabled, corner: str, fg: str, fg_dis: str, pad=(16, 7), border=None):
             el = f"AM{style}.border"
-            mk = lambda c, b=border: img(rounded(size, size, r, c, b, 1, corner))  # noqa: E731
+            mk = lambda c, b=border: tile(rounded(size, size, r, c, b, 1, corner), ctl)  # noqa: E731
             s.element_create(el, "image", mk(normal), ("disabled", mk(disabled)), ("pressed", mk(press)), ("active", mk(hover)),
-                             ("focus", mk(normal, p.accent)), border=r, padding=0, sticky="nsew")
+                             ("focus", mk(normal, p.accent)), border=r, padding=0, width=size, height=size, sticky="nsew")
             s.layout(style, [(el, {"sticky": "nsew", "children": [
                 ("Button.padding", {"sticky": "nsew", "children": [("Button.label", {"sticky": "nsew"})]})]})])
             s.configure(style, foreground=fg, background=corner, padding=(px(pad[0]), px(pad[1])), anchor="center", font="TkDefaultFont")
@@ -210,8 +237,9 @@ class Theme:
         # 侧栏导航、分段选择：都是单选按钮，选中时底色不同
         def tool(style: str, corner: str, selected: str, fg_sel: str, pad, font, anchor):
             el = f"AM{style}.border"
-            mk = lambda c: img(rounded(size, size, r, c, None, 1, corner))  # noqa: E731
-            s.element_create(el, "image", mk(corner), ("selected", mk(selected)), ("active", mk(p.hover)), border=r, padding=0, sticky="nsew")
+            mk = lambda c: tile(rounded(size, size, r, c, None, 1, corner), ctl)  # noqa: E731
+            s.element_create(el, "image", mk(corner), ("selected", mk(selected)), ("active", mk(p.hover)), border=r, padding=0,
+                             width=size, height=size, sticky="nsew")
             s.layout(style, [(el, {"sticky": "nsew", "children": [
                 ("Toolbutton.padding", {"sticky": "nsew", "children": [("Toolbutton.label", {"sticky": "nsew"})]})]})])
             s.configure(style, background=corner, foreground=p.muted, padding=pad, font=font, anchor=anchor)
@@ -251,9 +279,9 @@ class Theme:
                 s.map(style, background=[], foreground=[("disabled", p.other)], focuscolor=[("focus", p.accent)])
 
         # 输入框、下拉框
-        fld = lambda b, n=1, c=p.field: img(rounded(size, size, r, c, b, n, p.card))  # noqa: E731
+        fld = lambda b, n=1, c=p.field: tile(rounded(size, size, r, c, b, n, p.card), ctl)  # noqa: E731
         s.element_create("AMField.bg", "image", fld(p.field_border), ("focus", fld(p.accent, px(1.5))),
-                         ("readonly", fld(p.field_border)), border=r, padding=0, sticky="nsew")
+                         ("readonly", fld(p.field_border)), border=r, padding=0, width=size, height=size, sticky="nsew")
         s.layout("TEntry", [("AMField.bg", {"sticky": "nswe", "children": [
             ("Entry.padding", {"sticky": "nswe", "children": [("Entry.textarea", {"sticky": "nswe"})]})]})])
         s.configure("TEntry", padding=(px(10), px(6)), foreground=p.text, insertcolor=p.text, background=p.card)
