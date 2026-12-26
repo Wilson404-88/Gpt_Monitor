@@ -46,7 +46,7 @@ class OverviewPage(ttk.Frame):
         self.switches = [
             switch_row(scope, "浏览器和桌面应用", "把系统代理指向本工具，退出时恢复", self.v["set_system_proxy"],
                        lambda: app.apply_setting({"set_system_proxy": self.v["set_system_proxy"].get()}), 330),
-            switch_row(scope, "命令行工具（含 Codex）", "写入用户环境变量，之后新开的终端和程序生效", self.v["cli_env"],
+            switch_row(scope, "命令行工具（含 Codex、VS Code 扩展）", "之后新开的终端和程序生效，VS Code 需重新加载窗口", self.v["cli_env"],
                        lambda: app.apply_setting({"cli_env": self.v["cli_env"].get()}), 330),
             switch_row(scope, "模型不一致时通知", "", self.v["toast"],
                        lambda: app.apply_setting({"notify": {"toast": self.v["toast"].get()}}), 330)]

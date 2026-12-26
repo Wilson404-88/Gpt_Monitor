@@ -17,7 +17,7 @@ from typing import Any
 from mitmproxy import ctx, http
 from mitmproxy.net import encoding
 
-from . import debuglog
+from . import codexenv, debuglog
 from . import gpt_rules as gr
 from . import procinfo
 from .config import load_config
@@ -342,12 +342,12 @@ class AIModelMonitor:
             who = self._client(flow)
             self.tlog.debug("CONNECT %s:%s 来自 %s", host, flow.request.port, who)
             key = _proc_key(who)
-            if key and key[0] == "codex.exe" and not self.cfg.get("cli_env") and "codex" not in self._said:
+            if key and key[0].endswith("codex.exe") and not self.cfg.get("cli_env") and "codex" not in self._said:
                 self._said.add("codex")
                 self.say("[AI Monitor] 看到 Codex（codex.exe）经系统代理的连接。Codex 的对话走 WebSocket，只认环境变量 "
-                         "HTTPS_PROXY、不读系统代理，所以 Codex 命令行和 ChatGPT 桌面端里的 Codex 对话默认不会被检测"
-                         "（ChatGPT 网页版不受影响）。要检测它们：在托盘菜单打开「检测命令行工具」，然后完全退出并重新打开"
-                         " ChatGPT 桌面端和终端")
+                         "HTTPS_PROXY、不读系统代理，所以 Codex 命令行、VS Code 的 Codex 扩展和 ChatGPT 桌面端里的 Codex 对话"
+                         "默认不会被检测（ChatGPT 网页版不受影响）。要检测它们：在托盘菜单打开「检测命令行工具」，然后完全退出并"
+                         "重新打开 ChatGPT 桌面端和终端，VS Code 只需要重新加载窗口")
             if host not in self._seen_hosts and len(self._seen_hosts) < 50:
                 self._seen_hosts.add(host)
                 self.say(f"[AI Monitor] 已看到 {host} 的连接经过本工具（启动后首次）")
@@ -393,12 +393,15 @@ class AIModelMonitor:
                    "刷新页面即可正常使用，但不检测；按 README「根证书安装说明」装好证书后完全重启浏览器即恢复检测")
             self.hint(f"tlsc:{key[0]}", f"{who} 访问 {host} 时不信任本工具的根证书（{err}）。{how}")
             return
-        if key[0] == "codex.exe" and self.cfg.get("cli_env"):
+        codex = key[0].endswith("codex.exe")
+        if codex and self.cfg.get("cli_env"):
+            todo = (f"要检测它：{codexenv.RELOAD_HINT}" if key[0] == procinfo.VSCODE_CODEX.lower()
+                    else "完全退出并重新打开 ChatGPT 桌面端 / 终端后即可检测")
             variant, how = "stale", ("这个 Codex 进程是在打开「检测命令行工具」之前启动的，没有本工具的证书设置。之后它的连接直接放行"
-                                     "（能正常使用，但不检测）；完全退出并重新打开 ChatGPT 桌面端 / 终端后即可检测")
+                                     f"（能正常使用，但不检测）；{todo}")
         else:
             variant, how = "own", ("它使用自己的证书库。之后它的连接直接放行（能正常使用，但不检测）"
-                                   + ("；Codex 的检测方法见 README「Codex 与 ChatGPT 桌面端」" if key[0] == "codex.exe"
+                                   + ("；Codex 的检测方法见 README「Codex、VS Code 扩展与 ChatGPT 桌面端」" if codex
                                       else "；命令行工具的检测方法见 README「CLI 和脚本」"))
         said = f"tlsc:{key[0]}:{variant}"           # 同一个程序、同一种原因只说一次
         if said not in self._said:

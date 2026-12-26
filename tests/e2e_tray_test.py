@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import ssl
 import subprocess
 import sys
@@ -87,7 +88,10 @@ def main() -> int:
         self._toast_opens_records = opens_records
         notes.append((title, body))
 
+    codex_env = tmp / "codex" / ".env"          # 不碰真实的 ~/.codex
+    codex_env.parent.mkdir()
     patches = [
+        mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_env.parent)}),
         mock.patch.object(sysproxy, "read", side_effect=lambda: sysproxy.ProxySettings(**reg["s"].to_dict())),
         mock.patch.object(sysproxy, "write", side_effect=lambda s: reg.__setitem__("s", sysproxy.ProxySettings(**s.to_dict()))),
         mock.patch.object(userenv, "get", side_effect=lambda n: env.get(n)),
@@ -175,9 +179,12 @@ def main() -> int:
             app._toggle("cli_env")(None, None)
             check(wait_for(lambda: idle() and env.get("HTTPS_PROXY", ("",))[0] == f"http://127.0.0.1:{pp}", 15),
                   "开启「检测命令行工具」写入 HTTPS_PROXY")
+            check(codex_env.exists() and f'HTTPS_PROXY="http://127.0.0.1:{pp}"' in codex_env.read_text(encoding="utf-8"),
+                  "同时写入 Codex 的 .env（VS Code 的 Codex 扩展）")
             check(json.loads(cfg_path.read_text(encoding="utf-8"))["cli_env"] is True, "配置文件已保存 cli_env=true")
             app._toggle("cli_env")(None, None)
             check(wait_for(lambda: idle() and env == {"PATH": ("x", 2)}, 15), "关闭后环境变量恢复原样")
+            check(not codex_env.exists(), "关闭后 Codex 的 .env 已删除")
             app._toggle("set_system_proxy")(None, None)
             check(wait_for(lambda: idle() and not ours() and reg["s"].server == "127.0.0.1:7890", 15), "关闭「检测浏览器」恢复系统代理")
             app._toggle("set_system_proxy")(None, None)

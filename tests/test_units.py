@@ -14,7 +14,7 @@ import run_monitor  # noqa: E402
 from aimon import service as svc  # noqa: E402
 from aimon import gpt_rules as gr  # noqa: E402
 from aimon import sysproxy  # noqa: E402
-from aimon import userenv  # noqa: E402
+from aimon import codexenv, procinfo, userenv  # noqa: E402
 from aimon.config import DEFAULTS, load_config, update_config  # noqa: E402
 
 
@@ -445,6 +445,18 @@ class RobustnessTest(unittest.TestCase):
         self.assertTrue(hello("m", "codex.exe(100)"))
         fail("n", "codex.exe(600)")
         self.assertIn("打开「检测命令行工具」之前启动", (d / "logs" / "monitor.log").read_text(encoding="utf-8"))
+        # VS Code 扩展的 codex.exe 单独算一个程序：它没重新加载窗口，不影响命令行 Codex 的检测
+        ext = procinfo.VSCODE_CODEX
+        fail("o", f"{ext}(700)")
+        self.assertTrue(hello("p", f"{ext}(700)"))
+        self.assertFalse(hello("q", f"{ext}(701)"), "重新加载窗口后是新进程，应当重新检测")
+        mon = (d / "logs" / "monitor.log").read_text(encoding="utf-8")
+        self.assertIn(f"{ext}(700) 访问 chatgpt.com 时不信任", mon)
+        self.assertIn("重新加载窗口", mon)
+        m.cfg["cli_env"] = False
+        m._untrusted_exes.discard("codex.exe")
+        self.assertTrue(hello("r", f"{ext}(702)"))
+        self.assertFalse(hello("s", "codex.exe(800)"))
 
     def test_server_tls_failure_hint_needs_repeated_failures(self):
         from types import SimpleNamespace
@@ -497,15 +509,43 @@ class RobustnessTest(unittest.TestCase):
         import subprocess
         from aimon import procinfo
         t0 = time.time()
-        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+        p = subprocess.Popen(["cmd.exe", "/c", sys.executable, "-c", "import time; time.sleep(5)"])
         try:
+            time.sleep(0.5)
+            self.assertIn("cmd.exe", procinfo.started_after(("cmd.exe", "nonexistent.exe"), t0))
+            q = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])      # 同名的父进程（本测试）更早启动
             time.sleep(0.3)
-            exe = Path(sys.executable).name
-            self.assertEqual(procinfo.started_after((exe, "nonexistent.exe"), t0), [exe])
+            self.assertIn(q.pid, procinfo._snapshot())
+            self.assertLess(procinfo._root_start(q.pid, procinfo._snapshot()), t0)
+            q.kill()
+            q.wait()
             self.assertEqual(procinfo.started_after(("explorer.exe",), t0), [])
         finally:
             p.kill()
             p.wait()
+
+    def test_started_after_ignores_children_of_old_process(self):
+        """VS Code 一直开着时新开的 Code.exe 辅助进程不算「新打开的 VS Code」。"""
+        from aimon import procinfo
+        procs = {10: ("Code.exe", 1), 11: ("Code.exe", 10), 12: ("Code.exe", 11), 13: ("codex.exe", 11), 14: ("codex.exe", 99),
+                 20: ("cmd.exe", 21), 21: ("cmd.exe", 1)}
+        starts = {10: 100, 11: 500, 12: 501, 13: 502, 14: 503, 20: 400, 21: 450}        # 21 的编号被后来的进程重新使用
+        names = ("Code.exe", "codex.exe", procinfo.VSCODE_CODEX, "cmd.exe")
+        with mock.patch.object(procinfo, "_snapshot", return_value=procs), \
+                mock.patch.object(procinfo, "_start_time", side_effect=starts.get), \
+                mock.patch.object(procinfo, "client_name", side_effect=lambda p: {13: procinfo.VSCODE_CODEX, 14: "codex.exe"}[p]):
+            self.assertEqual(procinfo.started_after(names, 300), ["codex.exe", procinfo.VSCODE_CODEX, "cmd.exe"])
+            self.assertEqual(procinfo.started_after(names, 90)[0], "Code.exe")
+            self.assertEqual(procinfo.vscode_codex_starts(), [502])
+
+    def test_client_name_marks_vscode_extension(self):
+        from aimon import procinfo
+        ext = r"\extensions\openai.chatgpt-26.1218.51550-win32-x64\bin\windows-x86_64\codex.exe"
+        for path, want in ((r"c:\Users\x\.vscode" + ext, procinfo.VSCODE_CODEX), (r"D:\VSCode\data" + ext, procinfo.VSCODE_CODEX),
+                           (r"C:\Users\x\AppData\Local\Programs\OpenAI\Codex\bin\codex.exe", "codex.exe"),
+                           (r"C:\Users\x\.vscode" + ext.replace("codex.exe", "rg.exe"), "rg.exe"), (None, None)):
+            with mock.patch.object(procinfo, "process_path", return_value=path):
+                self.assertEqual(procinfo.client_name(1), want, path)
 
     def test_stale_env_reminder_on_disable(self):
         import tempfile
@@ -519,7 +559,17 @@ class RobustnessTest(unittest.TestCase):
                 mock.patch.object(svc, "_set_runonce"):
             sup._disable_cli_env()
         self.assertEqual(len(got), 1)
-        self.assertIn("ChatGPT 桌面端、终端仍按旧的环境变量", got[0])
+        self.assertIn("ChatGPT 桌面端、终端 仍按旧的环境变量", got[0])
+        # VS Code 一直开着、只重新加载过窗口：再重新加载一次即可；VS Code 也是期间打开的：要完全退出
+        ext = svc.procinfo.VSCODE_CODEX
+        for found, want, unwanted in (([ext], "重新加载窗口", "完全退出"), (["Code.exe", ext], "请完全退出并重新打开 VS Code", "重新加载窗口"),
+                                      (["cmd.exe", ext], "请完全退出并重新打开 终端；请在 VS Code 里按", "把它们")):
+            got.clear()
+            with mock.patch.object(svc.procinfo, "started_after", return_value=found):
+                sup._warn_stale_env(time.time() - 5)
+            self.assertEqual(len(got), 1)
+            self.assertIn(want, got[0])
+            self.assertNotIn(unwanted, got[0])
         got.clear()
         sup.cli_env_active, sup._cli_env_since = True, time.time()
         with mock.patch.object(svc.procinfo, "started_after", return_value=["ChatGPT.exe"]), \
@@ -643,7 +693,10 @@ class ServiceTestBase(unittest.TestCase):
         mock.patch.object(userenv, "get", side_effect=lambda n: self.env.get(n)).start()
         mock.patch.object(userenv, "set_values", side_effect=self._set_env).start()
         mock.patch.object(svc, "ensure_ca", lambda d: None).start()
-        mock.patch.dict("os.environ", {}, clear=True).start()
+        self.codex_env = d / "codex" / ".env"        # 不碰真实的 ~/.codex
+        self.codex_env.parent.mkdir()
+        mock.patch.dict("os.environ", {"CODEX_HOME": str(d / "codex")}, clear=True).start()
+        self.ext_starts = mock.patch.object(svc.procinfo, "vscode_codex_starts", return_value=[]).start()
         self.alive = {7890}         # 模拟哪些本机端口有程序在监听（Clash 是否在运行）
         mock.patch.object(sysproxy, "tcp_reachable", side_effect=lambda h, p, t=2.0: p in self.alive).start()
         self.addCleanup(mock.patch.stopall)
@@ -843,6 +896,54 @@ class CliEnvTest(ServiceTestBase):
         self.assertFalse(sup.env_backup.exists())
         sup.stop()
 
+    def test_codex_env_file(self):
+        """Codex 的 .env：开着时写入，端口变化时更新，关掉时还原；已在运行的 VS Code 扩展要提醒重新加载。"""
+        mine = b"OPENAI_BASE_URL=https://api.example.com\r\nHTTPS_PROXY=http://127.0.0.1:7890"
+        self.codex_env.write_bytes(mine)
+        got = []
+        sup = self.sup
+        sup.on_warning = got.append
+        sup.start()
+        sup.apply({"cli_env": True})
+        self.assertTrue(self.codex_env.read_bytes().startswith(mine + b"\n# >>> AI Monitor"))
+        self.assertEqual(codexenv.current()[0], "http://127.0.0.1:8899")
+        self.assertEqual(got, [], "没有在运行的扩展就不提醒")
+        self.ext_starts.return_value = [time.time()]
+        sup.apply({"listen_port": 8898})
+        self.assertEqual(codexenv.current()[0], "http://127.0.0.1:8898")
+        self.assertEqual(self.codex_env.read_bytes().count(b">>> AI Monitor"), 1)
+        self.assertEqual(len(got), 1)
+        self.assertIn("重新加载窗口", got[0])
+        with mock.patch.object(svc.procinfo, "started_after", return_value=[]):
+            sup.apply({"cli_env": False})
+        self.assertEqual(self.codex_env.read_bytes(), mine)
+        sup.stop()
+
+    def test_restore_continues_when_codex_env_is_locked(self):
+        self.sup.start()
+        self.sup.apply({"cli_env": True})
+        with mock.patch.object(codexenv, "clear", side_effect=PermissionError("denied")):
+            done = svc.restore_from_backup(self.sup.state_dir)
+        self.assertTrue(any("denied" in x for x in done) and "已按备份恢复用户环境变量" in done, done)
+        self.assertFalse(self.sup.env_backup.exists())
+        self.assertEqual(self.env["HTTPS_PROXY"], ("http://127.0.0.1:7890", 1))
+
+    def test_codex_env_not_writable_or_missing(self):
+        got = []
+        sup = self.sup
+        sup.on_warning = got.append
+        with mock.patch.object(codexenv, "write", side_effect=PermissionError("denied")):
+            update_config(self.cfg_path, {"cli_env": True})
+            sup.start()                                     # 写不了 .env 不影响监控启动和用户环境变量
+        self.assertTrue(sup.running and sup.cli_env_active)
+        self.assertIn("denied", got[0])
+        self.codex_env.parent.rmdir()                       # 没用过 Codex：不创建目录
+        sup.apply({"listen_port": 8898})
+        self.assertFalse(self.codex_env.parent.exists())
+        with mock.patch.object(svc.procinfo, "started_after", return_value=[]):
+            sup.stop()
+        self.assertEqual(self.env["HTTPS_PROXY"], ("http://127.0.0.1:7890", 1))
+
     def test_stop_restores_env_and_crash_recovery(self):
         update_config(self.cfg_path, {"cli_env": True})
         sup = self.sup
@@ -851,6 +952,7 @@ class CliEnvTest(ServiceTestBase):
         # 模拟崩溃：不调用 stop，新开一个服务且关闭 cli_env → 按备份恢复
         update_config(self.cfg_path, {"cli_env": False})
         sup._stop_evt.set()
+        self.assertTrue(self.codex_env.exists())
         sup2 = svc.MonitorService(self.cfg_path)
         sup2._start_child = lambda up: setattr(sup2, "upstream", up)
         sup2._stop_child = lambda: None
@@ -858,6 +960,7 @@ class CliEnvTest(ServiceTestBase):
         sup2.start()
         self.assertEqual(self.env["HTTPS_PROXY"], ("http://127.0.0.1:7890", 1))
         self.assertNotIn("SSL_CERT_FILE", self.env)
+        self.assertFalse(self.codex_env.exists(), "原来没有 .env，恢复后也不应留下")
         sup2.stop()
 
     def test_toggle_sysproxy_via_apply(self):

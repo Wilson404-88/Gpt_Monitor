@@ -26,7 +26,8 @@ DEFAULTS: dict = {
     "set_system_proxy": True,
     # 系统代理被其他程序（如 Clash 开关系统代理）改掉后，自动跟随新的上游并重新接管。
     "keep_system_proxy": True,
-    # 把 HTTPS_PROXY、证书路径等写入当前用户的环境变量，让之后新开的终端里的 CLI 经过监控；关闭 / 退出时恢复原值。
+    # 把 HTTPS_PROXY、证书路径等写入当前用户的环境变量和 Codex 的 .env，让之后新开的终端里的 CLI、重新加载窗口后的
+    # VS Code Codex 扩展经过监控；关闭 / 退出时恢复原值。
     "cli_env": False,
     # 需要解密检查的域名。"*.example.com" 表示子域名；写 "*" 表示解密所有 HTTPS（不推荐）。
     # 用第三方中转站时，把中转站域名加进来。

@@ -4,7 +4,7 @@
 
 ```
 浏览器 / ChatGPT 桌面端 ──(系统代理)──┐
-CLI（codex、Python/Node 脚本）──(HTTPS_PROXY)──┤→ AI Monitor 127.0.0.1:8899 ──→ 上游代理（Clash 等，可选）──→ 目标站点
+CLI、VS Code 的 Codex 扩展 ──(HTTPS_PROXY)──┤→ AI Monitor 127.0.0.1:8899 ──→ 上游代理（Clash 等，可选）──→ 目标站点
 ```
 
 默认检查 GPT 系列模型（`gpt-*`、`o1/o3/o4*`、`chatgpt-*`、`codex*` 等，见 `gpt_model_pattern`），也可以在设置里打开对 [Claude 模型](#claude-模型)的检查；其他模型的请求原样放行，不记录。仅支持 Windows 10 / 11。
@@ -72,7 +72,7 @@ python -m venv .venv
 |---|---|
 | 状态行 / 今日计数 | 当前检测范围、上游代理；今天一致、不一致的条数 |
 | 检测浏览器 / 桌面应用（系统代理） | 开：把 Windows 系统代理指向本工具；关：恢复原系统代理 |
-| 检测命令行工具（环境变量） | 开：把 `HTTPS_PROXY`、证书路径等写入**当前用户环境变量**，对之后新开的终端生效（已经打开的终端不受影响，需要重开）；关闭、暂停或退出时恢复原值 |
+| 检测命令行工具（含 Codex、VS Code 扩展） | 开：把 `HTTPS_PROXY`、证书路径等写入**当前用户环境变量**和 Codex 的 `.env`，对之后新开的终端、重新加载后的 VS Code 窗口生效（已经打开的不受影响）；关闭、暂停或退出时恢复原值 |
 | 模型不一致时通知 | 系统通知开关（记录和红色图标不受影响） |
 | 打开主窗口 / 查看记录… / 连接自检… / 设置… | 打开主窗口的对应页面 |
 | 添加中转站域名… | 粘贴域名或接口地址，例如 `https://api.example.com/v1`，立即生效 |
@@ -150,21 +150,24 @@ codex ...                    # 之后在这个窗口里运行的程序都会经�
 
 这两个脚本用于源码运行。脚本会设置 `HTTP(S)_PROXY`、`NODE_EXTRA_CA_CERTS`、`NODE_USE_ENV_PROXY`，以及 `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE`。后两个指向「常用根证书 + 监控根证书」的合并文件，所以不影响访问其他网站。
 
-### Codex 与 ChatGPT 桌面端
+### Codex、VS Code 扩展与 ChatGPT 桌面端
 
-实测（Codex CLI 0.178、ChatGPT 桌面端 26.1212，2026-12）：
+实测（Codex CLI 0.178、ChatGPT 桌面端 26.1212、VS Code 的 Codex 扩展 26.1218，2026-12）：
 
 | 流量 | 走哪条路 | 默认（只开系统代理）能否检测 |
 |---|---|---|
 | ChatGPT 网页版（浏览器） | 系统代理 | 能 |
 | ChatGPT 桌面端：界面本身、生成标题等 | 系统代理（Chromium 网络栈）；生成标题有时也由 `codex.exe` 发出 | 能（由 `codex.exe` 发出的不能） |
-| ChatGPT 桌面端里的 Codex 对话、Codex CLI 的对话 | 内置的 `codex.exe` 用 WebSocket 连 `chatgpt.com/backend-api/codex/responses`，**只认 `HTTPS_PROXY` 环境变量，不读系统代理** | 不能 |
+| ChatGPT 桌面端里的 Codex 对话、Codex CLI 的对话、VS Code 的 Codex 扩展 | 内置的 `codex.exe` 用 WebSocket 连 `chatgpt.com/backend-api/codex/responses`，**只认 `HTTPS_PROXY` 环境变量，不读系统代理** | 不能 |
 | `codex.exe` 的其他请求（模型列表、用量等） | 读系统代理，但**不信任 Windows 证书库里的根证书**，只认 `CODEX_CA_CERTIFICATE` / `SSL_CERT_FILE` | — |
 
 因此：
 
 - 默认情况下，`codex.exe` 第一次连本工具时握手失败，本工具记住这个程序，之后它的连接**直接放行、不解密**，Codex 照常可用（日志里有一行「不信任本工具的根证书……直接放行」）。早期版本没有放行，Codex CLI 会一直 `Reconnecting...` 连不上。
 - 要检测 Codex 的对话：托盘菜单打开「检测命令行工具」（写入 `HTTPS_PROXY` 和 `SSL_CERT_FILE`），然后**完全退出并重新打开** ChatGPT 桌面端（任务栏右下角的图标也要退出）和终端。环境变量只在程序启动时读取，之前已经开着的程序不受影响。
+- **VS Code 的 Codex 扩展**（`openai.chatgpt`）：同样打开「检测命令行工具」，然后在 VS Code 里按 Ctrl+Shift+P，执行「开发人员: 重新加载窗口」（Developer: Reload Window），不用退出 VS Code。扩展已经在运行时，本工具会弹通知提醒；记录里的来源显示为 `VS Code 扩展 codex.exe(进程号)`。退出本工具后要再重新加载一次，否则扩展会一直 `Reconnecting`。
+  - 原理：扩展自带的 `codex.exe` 继承 VS Code 启动时的环境变量，VS Code 先开着就拿不到新的值。所以本工具同时把这些变量写进 Codex 的 `.env`（`%USERPROFILE%\.codex\.env`，设置了 `CODEX_HOME` 时在该目录下），`codex.exe` 每次启动都会读它，且优先于环境变量。只增删「AI Monitor」标记之间的内容，你自己写的不受影响。
+  - 在 WSL、SSH 远程或容器窗口里，扩展运行在另一个系统中，不会被检测。
 - 关掉「检测命令行工具」或退出本工具后，期间打开的 ChatGPT 桌面端、终端仍指向本工具，会连不上网，本工具会弹通知列出它们，重新打开即可。
 - 经较慢的代理节点时，开着「检测命令行工具」的 Codex 刚启动可能打印一次 `failed to refresh available models: request timed out`：它刷新模型列表只等 5 秒，经本工具和代理节点的第一批连接偶尔超过这个时间。Codex 会自动重试，不影响对话（实测经一个海外节点第一批约 5.5 秒，重试 1.6 秒）。
 - 如果只开系统代理、聊天后只看到一条 `gpt-6-luna` 之类的记录：那是桌面端生成对话标题的请求，对话本身没有经过本工具，按上面打开「检测命令行工具」。
@@ -206,7 +209,7 @@ codex ...                    # 之后在这个窗口里运行的程序都会经�
 
 ## 日志
 
-- 日志目录下的 `YYYYMMDD.jsonl`：每次 GPT 请求记一行，字段包括 `status`、`host`、`request_model`、`response_models`、`client`（发起请求的进程，如 `chrome.exe(1234)`、`codex.exe(5678)`）、`streamed`、`notified`。
+- 日志目录下的 `YYYYMMDD.jsonl`：每次 GPT 请求记一行，字段包括 `status`、`host`、`request_model`、`response_models`、`client`（发起请求的进程，如 `chrome.exe(1234)`、`codex.exe(5678)`、`VS Code 扩展 codex.exe(9012)`）、`streamed`、`notified`。
 - `monitor.log`：给人看的运行日志（启动、代理切换、判定结果、各种提示），每行带时间。托盘进程和监控子进程都写这个文件，用系统级的「只追加」方式写入，不会互相覆盖。
 - `debug\` 下的调试日志，按用途分开，每个文件超过 2 MB 自动滚动（最多保留 3 份）。不含请求和回复正文；`debug_log: false` 可关闭：
 
@@ -231,8 +234,8 @@ codex ...                    # 之后在这个窗口里运行的程序都会经�
 | 只有「监听 … / 系统代理已指向本工具」，没有「已看到 chatgpt.com 的连接经过本工具」 | 浏览器的流量没有经过本工具 | 见下方「浏览器没有走系统代理」 |
 | 「自检：启动后 2 分钟内没有任何程序的连接经过本工具」 | 同上 | 同上 |
 | 有「已看到 chatgpt.com …」，但聊天后没有判定记录 | 流量经过了，但接口没被识别 | 看有没有「发现未识别的接口」一行；接口路径变了但请求内容能认出时会记「按请求内容识别出模型调用」并照常判定。都没有就导出诊断包 |
-| 「xxx.exe 访问 chatgpt.com 时不信任本工具的根证书……直接放行」 | 根证书没装好，或该程序用自己的证书库（如 `codex.exe`）。之后它的连接放行、不检测，程序照常可用 | 浏览器：按「根证书安装说明」安装，然后完全退出浏览器再打开；Codex：见「Codex 与 ChatGPT 桌面端」 |
-| 「看到 Codex（codex.exe）经系统代理的连接……」，桌面端 / Codex 聊天后没有记录 | Codex 的对话不走系统代理 | 见「Codex 与 ChatGPT 桌面端」 |
+| 「xxx.exe 访问 chatgpt.com 时不信任本工具的根证书……直接放行」 | 根证书没装好，或该程序用自己的证书库（如 `codex.exe`）。之后它的连接放行、不检测，程序照常可用 | 浏览器：按「根证书安装说明」安装，然后完全退出浏览器再打开；Codex：见「Codex、VS Code 扩展与 ChatGPT 桌面端」 |
+| 「看到 Codex（codex.exe）经系统代理的连接……」，桌面端 / Codex 聊天后没有记录 | Codex 的对话不走系统代理 | 见「Codex、VS Code 扩展与 ChatGPT 桌面端」 |
 | 「连接 chatgpt.com 连续失败 3 次（TLS 握手 …）」或「请求失败 … 经上游代理 … 连接目标失败」 | 代理节点连不上 OpenAI（同一网站 2 分钟内连续失败 3 次、中间没成功过才提示；偶发一次只记 `errors.log`） | 在 Clash 里换节点 |
 | 「插件内部出错 …」 | 本工具的缺陷 | 导出诊断包发给开发者（`errors.log` 里有堆栈） |
 
@@ -247,9 +250,9 @@ codex ...                    # 之后在这个窗口里运行的程序都会经�
 
 - 本工具只能检查回复**声明**的模型字段。中转站如果把真实模型名改写成你请求的名字，就检测不出来。
 - ChatGPT 网页版 / 桌面端的回复格式没有公开文档。目前按 `model_slug` 字段解析，已用真实的 ChatGPT 网页流量验证过；网页改版后如果总是显示「回复无模型」，打开 `debug_dump` 抓一份样本来适配。
-- 有些程序既不读系统代理，也不读 `HTTPS_PROXY`；还有的做了证书固定或只认自带的证书库。前者不会经过本工具；后者第一次握手失败后会被放行、不检测（程序照常可用），见「Codex 与 ChatGPT 桌面端」。
+- 有些程序既不读系统代理，也不读 `HTTPS_PROXY`；还有的做了证书固定或只认自带的证书库。前者不会经过本工具；后者第一次握手失败后会被放行、不检测（程序照常可用），见「Codex、VS Code 扩展与 ChatGPT 桌面端」。
 - 如果 Clash 开启了「系统代理守卫」之类会把系统代理反复改回的功能，本工具会在检测到三次相同的改回后停止抢占，并发通知提醒，此时浏览器流量不经过监控。请关掉守卫功能。
-- 「检测命令行工具」写入的是用户级环境变量。程序被强制结束（没有正常退出）时，这些变量会残留并指向已经不存在的 8899 端口，新开的终端里 CLI 会连不上。重新启动托盘程序，或执行 `run_monitor.py restore-proxy` 即可恢复。`SSL_CERT_FILE` 指向的合并证书文件包含常用根证书，但不包含公司内网自签的根证书；如果某个 CLI 依赖这类证书，开启此项后它可能报证书错误，此时请关掉此项。
+- 「检测命令行工具」写入的是用户级环境变量和 Codex 的 `.env`。程序被强制结束（没有正常退出）时，它们会残留并指向已经不存在的 8899 端口，新开的终端里 CLI 会连不上。重新启动托盘程序，或执行 `run_monitor.py restore-proxy` 即可恢复。`SSL_CERT_FILE` 指向的合并证书文件包含常用根证书，但不包含公司内网自签的根证书；如果某个 CLI 依赖这类证书，开启此项后它可能报证书错误，此时请关掉此项。
 - Clash 用 TUN 模式时，本工具的出口流量会被 TUN 接管，正常可用；但没有指向本工具的程序会直接进 TUN，不会被监控。
 - 上游代理只支持 HTTP 代理（Clash 的 mixed 端口、`port` 端口都可以）。只开了 SOCKS 端口时会退化为直连，并给出警告。
 - 托盘程序被任务管理器强制结束时，系统代理会一直指向已经不存在的 8899，浏览器断网，直到重新打开 AI Monitor 或下次登录（`RunOnce` 恢复项）。立即恢复：重新打开 AI Monitor 再退出，或在「设置 → 网络 → 代理」里关掉「使用代理服务器」。
@@ -298,7 +301,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1     # 加 -NoInstaller 只生
 | `aimon\ui\` | 主窗口（概览、记录、连接自检、设置）、证书安装引导、主题和控件 |
 | `aimon\records.py`、`aimon\logtail.py` | 判定记录的读取、筛选、统计、导出 CSV、过期清理；托盘跟踪新记录 |
 | `aimon\health.py`、`aimon\updater.py` | 连接自检；检查更新 |
-| `aimon\userenv.py` | 读写当前用户环境变量 |
+| `aimon\userenv.py`、`aimon\codexenv.py` | 读写当前用户环境变量；读写 Codex 的 `.env` |
 | `run_monitor.py` | 控制台版启动器及 install-cert / restore-proxy 等命令 |
 | `monitor_addon.py`、`aimon\addon.py` | mitmproxy 插件：识别请求、边转发边缓存回复、判定、通知、日志 |
 | `aimon\gpt_rules.py` | GPT / Claude 接口识别、模型字段提取、一致性规则（纯函数） |

@@ -22,7 +22,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Callable
 
-from . import procinfo, sysproxy, userenv
+from . import codexenv, procinfo, sysproxy, userenv
 from . import debuglog, records
 from .console import safe_print
 from .config import APP_DIR, DEFAULT_CONFIG_PATH, FROZEN, load_config, update_config
@@ -148,6 +148,10 @@ def restore_from_backup(state_dir: str | Path, listen: tuple[str, int] | None = 
     if f.exists():
         orig = json.loads(f.read_text(encoding="utf-8"))
         userenv.set_values({n: (tuple(orig[n]) if orig.get(n) else None) for n in CLI_ENV_NAMES})
+        try:
+            codexenv.clear()
+        except OSError as e:        # 不能影响后面的恢复步骤（卸载时还要删除根证书等）
+            done.append(f"没能清理 Codex 的 .env，请手动删除其中「AI Monitor」标记之间的内容：{e}")
         f.unlink()
         done.append("已按备份恢复用户环境变量")
     (state / "mitmdump_pid.json").unlink(missing_ok=True)
@@ -217,6 +221,7 @@ def filter_bypass(bypass: str, hosts: list[str]) -> str:
 
 # 开着「检测命令行工具」期间启动的这些程序会一直带着指向本工具的环境变量，本工具停止后它们连不上网
 STALE_ENV_PROCS = {"ChatGPT.exe": "ChatGPT 桌面端", "codex.exe": "Codex", "Code.exe": "VS Code",
+                   procinfo.VSCODE_CODEX: "VS Code 的 Codex 扩展",
                    "WindowsTerminal.exe": "终端", "powershell.exe": "终端", "pwsh.exe": "终端", "cmd.exe": "终端"}
 
 
@@ -480,7 +485,7 @@ class MonitorService:
                 pass
             if self._wait_port_free(6):
                 return
-        who = f"{procinfo.process_name(pid)}（PID {pid}）" if pid else "其他程序"
+        who = f"{procinfo.client_name(pid)}（PID {pid}）" if pid else "其他程序"
         raise RuntimeError(f"端口 {self.host}:{self.port} 已被 {who} 占用，请在设置里换一个监听端口")
 
     def _start_child(self, upstream: str | None) -> None:
@@ -709,12 +714,28 @@ class MonitorService:
         self.cli_env_active = True
         self._update_runonce()
         self.log("已写入用户环境变量（之后新开的终端里的 CLI 经过监控）")
+        self._write_codex_env()
+
+    def _write_codex_env(self) -> None:
+        try:
+            f = codexenv.write(cli_env_values(self.cfg))
+        except OSError as e:
+            self._warn(f"没能写入 Codex 的 .env（{e}）：VS Code 的 Codex 扩展要完全退出并重新打开 VS Code 才能检测")
+            return
+        if f is None:
+            return
+        self.log(f"已写入 {f}（之后启动的 Codex 经过监控，包括 VS Code 的 Codex 扩展）")
+        if procinfo.vscode_codex_starts():
+            msg = f"VS Code 的 Codex 扩展已经在运行，重新加载窗口后才会被检测：{codexenv.RELOAD_HINT}"
+            self.log("提醒：" + msg)
+            self.on_warning(msg)
 
     def _disable_cli_env(self, warn: bool = True) -> None:
         if self.env_backup.exists():
             try:
                 orig = json.loads(self.env_backup.read_text(encoding="utf-8"))
                 userenv.set_values({n: (tuple(orig[n]) if orig.get(n) else None) for n in CLI_ENV_NAMES})
+                codexenv.clear()
                 self.env_backup.unlink()
                 self.log("已恢复用户环境变量")
             except (OSError, ValueError) as e:
@@ -733,10 +754,16 @@ class MonitorService:
         except OSError as e:
             self.dbg.warning("查找期间启动的程序失败：%s", e)
             return
-        names = list(dict.fromkeys(STALE_ENV_PROCS[n] for n in found))
-        if names:       # 只提醒一次，不当成错误留在菜单状态行
-            msg = (f"开着「检测命令行工具」时打开的{'、'.join(names)}仍按旧的环境变量连接本工具"
-                   f"（{self.cfg['listen_host']}:{self.cfg['listen_port']}），本工具停止后会连不上网，请把它们完全退出后重新打开")
+        # VS Code 本身没有重开过时，扩展只需要重新加载窗口；VS Code 也是期间打开的，就要完全退出
+        reload_ext = procinfo.VSCODE_CODEX in found and "Code.exe" not in found
+        who = list(dict.fromkeys(STALE_ENV_PROCS[n] for n in found if n != procinfo.VSCODE_CODEX))
+        todo = [f"请完全退出并重新打开 {'、'.join(who)}"] if who else []
+        if reload_ext:
+            who.append(STALE_ENV_PROCS[procinfo.VSCODE_CODEX])
+            todo.append("请" + codexenv.RELOAD_HINT)
+        if who:       # 只提醒一次，不当成错误留在菜单状态行
+            msg = (f"开着「检测命令行工具」时打开的 {'、'.join(who)} 仍按旧的环境变量连接本工具"
+                   f"（{self.cfg['listen_host']}:{self.cfg['listen_port']}），本工具停止后会连不上网，{'；'.join(todo)}")
             self.log("提醒：" + msg)
             self.on_warning(msg)
 

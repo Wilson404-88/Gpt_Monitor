@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from collections import Counter
 from datetime import date, timedelta
@@ -20,7 +21,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from aimon import gpt_rules as gr  # noqa: E402
-from aimon import health, records, sysproxy, updater, userenv  # noqa: E402
+from aimon import codexenv, health, procinfo, records, sysproxy, updater, userenv  # noqa: E402
 from aimon import service as svc  # noqa: E402
 from aimon.addon import AIModelMonitor  # noqa: E402
 from aimon.config import DEFAULTS, load_config  # noqa: E402
@@ -35,6 +36,40 @@ TODAY = date(2026, 3, 10)
 def rec(status="match", host="api.openai.com", req="gpt-5", resp=("gpt-5",), hour=9, day=TODAY, **kw):
     return {"time": f"{day.isoformat()}T{hour:02d}:30:00", "status": status, "host": host, "request_model": req,
             "response_models": list(resp), "client": "python.exe(1)", "path": "/v1/responses", "kind": "responses", **kw}
+
+
+class CodexEnvTest(unittest.TestCase):
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+        p = mock.patch.dict("os.environ", {"CODEX_HOME": str(self.d)})
+        p.start()
+        self.addCleanup(p.stop)
+        self.f = self.d / ".env"
+
+    def test_roundtrip_keeps_user_content(self):
+        for old in (None, b"A=1\n", b"A=1", b"A=1\r\nB=2\r\n", "# 中文\nA=1\n\n".encode()):
+            self.f.unlink(missing_ok=True)
+            if old is not None:
+                self.f.write_bytes(old)
+            for port in (1, 2):         # 重复写入只留最后一段
+                self.assertEqual(codexenv.write({"HTTPS_PROXY": f"http://127.0.0.1:{port}"}), self.f)
+            self.assertEqual(codexenv.current()[0], "http://127.0.0.1:2")
+            self.assertTrue(codexenv.clear())
+            self.assertEqual(self.f.read_bytes() if self.f.exists() else None, old)
+            self.assertFalse(codexenv.clear())
+
+    def test_edits_made_meanwhile_are_kept(self):
+        self.f.write_bytes(b"A=1")
+        codexenv.write({"HTTPS_PROXY": "http://127.0.0.1:1"})
+        self.f.write_bytes(self.f.read_bytes().replace(b"\n", b"\r\n") + b"B=2\r\n")       # 用户用编辑器加了一行，换行变成 CRLF
+        self.assertEqual(codexenv.current()[0], "http://127.0.0.1:1")
+        codexenv.clear()
+        self.assertEqual(self.f.read_bytes(), b"A=1\nB=2\r\n")
+
+    def test_quotes_windows_paths(self):
+        codexenv.write({"SSL_CERT_FILE": r"C:\Users\it's $x\ca.pem"})
+        self.assertIn(rb'''SSL_CERT_FILE="C:\\Users\\it's \$x\\ca.pem"''', self.f.read_bytes())
 
 
 class TempDirTest(unittest.TestCase):
@@ -290,7 +325,30 @@ class HealthTest(TempDirTest):
         for on, value, want in ((True, ours, "ok"), (True, other, "fail"), (True, None, "fail"),
                                 (False, None, "info"), (False, other, "info"), (False, ours, "warn")):
             env.return_value = value
-            self.assertEqual(health.check_cli_env({**self.cfg, "cli_env": on}).level, want, (on, value))
+            with mock.patch.dict("os.environ", {"CODEX_HOME": r"C:\nonexistent"}):          # 没用过 Codex
+                self.assertEqual(health.check_cli_env({**self.cfg, "cli_env": on}).level, want, (on, value))
+
+    def test_cli_env_codex(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        env = mock.patch.object(userenv, "get", return_value=("http://127.0.0.1:8899", 1)).start()
+        starts = mock.patch.object(procinfo, "vscode_codex_starts", return_value=[]).start()
+        mock.patch.dict("os.environ", {"CODEX_HOME": str(d)}).start()
+        on, off = {**self.cfg, "cli_env": True}, {**self.cfg, "cli_env": False}
+        c = health.check_cli_env(on)
+        self.assertEqual(c.level, "fail")
+        self.assertIn(".env", c.detail)
+        codexenv.write({"HTTPS_PROXY": "http://127.0.0.1:8899"})
+        self.assertEqual(health.check_cli_env(on).level, "ok")
+        starts.return_value = [time.time() + 5]             # 写入之后启动的扩展：正常
+        self.assertEqual(health.check_cli_env(on).level, "ok")
+        starts.return_value = [time.time() - 60]            # 写入之前就在运行：要重新加载窗口
+        c = health.check_cli_env(on)
+        self.assertEqual((c.level, c.fix), ("warn", codexenv.RELOAD_HINT))
+        env.return_value = None
+        self.assertEqual(health.check_cli_env(off).level, "warn", "开关关着但 .env 没清掉")
+        codexenv.clear()
+        self.assertEqual(health.check_cli_env(off).level, "info")
 
     def test_openai_probe_results(self):
         def run(result):

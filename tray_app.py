@@ -256,7 +256,7 @@ class TrayApp:
             pystray.Menu.SEPARATOR,
             I("检测浏览器 / 桌面应用（系统代理）", self._toggle("set_system_proxy"),
               checked=lambda i: bool(self.cfg["set_system_proxy"])),
-            I("检测命令行工具（环境变量）", self._toggle("cli_env"), checked=lambda i: bool(self.cfg["cli_env"])),
+            I("检测命令行工具（含 Codex、VS Code 扩展）", self._toggle("cli_env"), checked=lambda i: bool(self.cfg["cli_env"])),
             I("模型不一致时通知", self._toggle_notify, checked=lambda i: bool(self.cfg["notify"]["toast"])),
             pystray.Menu.SEPARATOR,
             I("打开主窗口", self._open_main),

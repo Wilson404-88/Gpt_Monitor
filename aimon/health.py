@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-from . import procinfo, sysproxy, userenv
+from . import codexenv, procinfo, sysproxy, userenv
 from .records import StatsStore
 
 OK, WARN, FAIL, INFO = "ok", "warn", "fail", "info"
@@ -75,15 +75,22 @@ def check_upstream(status: dict) -> Check:
 def check_cli_env(cfg: dict) -> Check:
     port = int(cfg["listen_port"])
     v = userenv.get("HTTPS_PROXY")
-    ours = bool(v) and sysproxy.server_points_to(v[0].split("://", 1)[-1], cfg["listen_host"], port)
+    def points(url: str) -> bool:
+        return sysproxy.server_points_to(url.split("://", 1)[-1], cfg["listen_host"], port)
+    ours = bool(v) and points(v[0])
+    codex = codexenv.current()          # Codex 的 .env（VS Code 的 Codex 扩展靠它）
+    codex_ours = codex is not None and points(codex[0])
     if cfg["cli_env"]:
-        if ours:
-            return Check(OK, "命令行工具", "环境变量已写入，之后新开的终端和程序会经过监控（已经开着的需要重开）")
-        return Check(FAIL, "命令行工具", "开关已打开，但用户环境变量没有指向本工具", "把「检测命令行工具」关掉再打开一次")
-    if ours:
-        return Check(WARN, "命令行工具", "开关是关着的，但用户环境变量还指向本工具，新开的终端可能连不上网",
-                     "把「检测命令行工具」打开再关掉，会恢复原来的值")
-    return Check(INFO, "命令行工具", "没有打开「检测命令行工具」：Codex 命令行和 ChatGPT 桌面端里的 Codex 对话不会被检测")
+        if not ours or (codexenv.env_file() is not None and not codex_ours):
+            return Check(FAIL, "命令行工具", f"开关已打开，但{'Codex 的 .env' if ours else '用户环境变量'}没有指向本工具",
+                         "把「检测命令行工具」关掉再打开一次")
+        if codex_ours and any(t < codex[1] for t in procinfo.vscode_codex_starts()):
+            return Check(WARN, "命令行工具", "VS Code 的 Codex 扩展在开始监控之前就已启动，它的对话可能没有被检测", codexenv.RELOAD_HINT)
+        return Check(OK, "命令行工具", "环境变量已写入，之后新开的终端、程序和重新加载的 VS Code 窗口会经过监控（已经开着的需要重开）")
+    if ours or codex_ours:
+        return Check(WARN, "命令行工具", f"开关是关着的，但{'用户环境变量' if ours else 'Codex 的 .env'}还指向本工具，"
+                     f"新开的{'终端' if ours else ' Codex '}可能连不上网", "把「检测命令行工具」打开再关掉，会恢复原来的值")
+    return Check(INFO, "命令行工具", "没有打开「检测命令行工具」：Codex 命令行、VS Code 的 Codex 扩展和 ChatGPT 桌面端里的 Codex 对话不会被检测")
 
 
 def probe(cfg: dict, timeout: float = 15, host: str = PROBE_HOST, port: int = 443, path: str = PROBE_PATH,

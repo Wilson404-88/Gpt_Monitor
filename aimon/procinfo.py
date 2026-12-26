@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import re
 import socket
 import sys
 from ctypes import wintypes
@@ -9,6 +10,10 @@ from ctypes import wintypes
 AF_INET, AF_INET6 = 2, 23
 TCP_TABLE_OWNER_PID_ALL = 5
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+VSCODE_CODEX = "VS Code 扩展 codex.exe"
+# 例如 C:\Users\x\.vscode\extensions\openai.chatgpt-26.1218.51550-win32-x64\bin\windows-x86_64\codex.exe
+_VSCODE_CODEX_PATH = re.compile(r"\\extensions\\openai\.chatgpt-[^\\]+\\.*\\codex\.exe$", re.I)
 
 
 class _ROW4(ctypes.Structure):
@@ -76,9 +81,12 @@ def listening_pid(port: int) -> int | None:
     return None
 
 
-def process_name(pid: int) -> str | None:
+def client_name(pid: int) -> str | None:
+    """进程的 exe 名；VS Code 的 Codex 扩展自带的 codex.exe 单独标明，和命令行、桌面端的区分开。"""
     p = process_path(pid)
-    return p.rsplit("\\", 1)[-1] if p else None
+    if not p:
+        return None
+    return VSCODE_CODEX if _VSCODE_CODEX_PATH.search(p) else p.rsplit("\\", 1)[-1]
 
 
 def process_path(pid: int) -> str | None:
@@ -108,7 +116,7 @@ def describe_client(peer: tuple | None, listen_port: int) -> str | None:
     pid = pid_for_client(port, listen_port)
     if pid is None:
         return None
-    return f"{process_name(pid) or '?'}({pid})"
+    return f"{client_name(pid) or '?'}({pid})"
 
 
 # ------------------------------------------------------------------ 找出某个时间之后启动的进程
@@ -138,28 +146,59 @@ def _start_time(pid: int) -> float | None:
         k32.CloseHandle(h)
 
 
-def started_after(names: tuple[str, ...], since: float) -> list[str]:
-    """名字在 names 里（不区分大小写）、且在 since（Unix 秒）之后启动的进程名，去重并保持 names 的顺序。"""
+def _snapshot() -> dict[int, tuple[str, int]]:
+    """当前所有进程：pid -> (exe 名, 父进程 pid)。"""
     if sys.platform != "win32":
-        return []
+        return {}
     k32 = ctypes.windll.kernel32
     k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
     snap = k32.CreateToolhelp32Snapshot(0x2, 0)          # TH32CS_SNAPPROCESS
     if not snap or snap == wintypes.HANDLE(-1).value:
-        return []
-    want = {n.lower(): n for n in names}
-    found: set[str] = set()
+        return {}
+    procs: dict[int, tuple[str, int]] = {}
     try:
         e = _PROCESSENTRY32W()
         e.dwSize = ctypes.sizeof(e)
         ok = k32.Process32FirstW(snap, ctypes.byref(e))
         while ok:
-            name = e.szExeFile.lower()
-            if name in want and name not in found:
-                st = _start_time(e.th32ProcessID)
-                if st is not None and st >= since:
-                    found.add(name)
+            procs[e.th32ProcessID] = (e.szExeFile, e.th32ParentProcessID)
             ok = k32.Process32NextW(snap, ctypes.byref(e))
     finally:
         k32.CloseHandle(snap)
-    return [want[n.lower()] for n in names if n.lower() in found]
+    return procs
+
+
+def _root_start(pid: int, procs: dict[int, tuple[str, int]]) -> float | None:
+    """沿父进程往上找到同名的最上层进程，返回它的启动时间。子进程的环境变量是从它继承的：
+    例如 VS Code 运行中随时会新开 Code.exe 辅助进程，它们带的仍是 VS Code 启动时的环境变量。"""
+    start = _start_time(pid)
+    while start is not None:
+        name, parent = procs[pid]
+        if parent not in procs or procs[parent][0].lower() != name.lower():
+            break
+        up = _start_time(parent)
+        if up is None or up > start:        # 父进程已退出、编号被别的进程重新使用
+            break
+        pid, start = parent, up
+    return start
+
+
+def started_after(names: tuple[str, ...], since: float) -> list[str]:
+    """名字在 names 里（不区分大小写）、且在 since（Unix 秒）之后启动的程序名，去重并保持 names 的顺序。
+    VS Code 的 Codex 扩展用 VSCODE_CODEX 表示，不算在 codex.exe 里。"""
+    want = {n.lower() for n in names}
+    procs = _snapshot()
+    found: set[str] = set()
+    for pid, (exe, _) in procs.items():
+        name = ((client_name(pid) or exe) if exe.lower() == "codex.exe" else exe).lower()
+        if name in want and name not in found:
+            st = _root_start(pid, procs)
+            if st is not None and st >= since:
+                found.add(name)
+    return [n for n in names if n.lower() in found]
+
+
+def vscode_codex_starts() -> list[float]:
+    """正在运行的 VS Code Codex 扩展（它自带的 codex.exe）的启动时间。"""
+    pids = [pid for pid, (exe, _) in _snapshot().items() if exe.lower() == "codex.exe" and client_name(pid) == VSCODE_CODEX]
+    return [t for t in map(_start_time, pids) if t is not None]
